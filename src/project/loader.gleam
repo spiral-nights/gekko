@@ -230,26 +230,61 @@ pub fn discover_and_parse(
   base_dir: String,
   mod_prefix: Option(String),
 ) -> Result(List(#(String, glance.Module, PrepassResult)), String) {
+  use files <- result.try(discover_module_files_with_prefix(
+    base_dir,
+    mod_prefix,
+  ))
+  list.try_map(files, fn(entry) {
+    let #(mod_name, full_path) = entry
+    parse_module_file(mod_name, full_path)
+  })
+}
+
+/// Recursively list `#(mod_name, file_path)` for all `.gleam` files under
+/// `src_dir` without reading or parsing their contents.
+pub fn discover_module_files(
+  src_dir: String,
+) -> Result(List(#(String, String)), String) {
+  case simplifile.is_directory(src_dir) {
+    Ok(True) -> discover_module_files_with_prefix(src_dir, None)
+    _ -> Ok([])
+  }
+}
+
+fn discover_module_files_with_prefix(
+  base_dir: String,
+  mod_prefix: Option(String),
+) -> Result(List(#(String, String)), String) {
   use rel_paths <- result.try(collect_gleam_files(base_dir, ""))
   let sorted_paths = list.sort(rel_paths, string.compare)
-  list.try_map(sorted_paths, fn(rel) {
-    let full_path = filepath.join(base_dir, rel)
-    let mod_base = filepath.strip_extension(rel)
-    let mod_name = case mod_prefix {
-      Some(pfx) -> pfx <> "/" <> mod_base
-      None -> mod_base
-    }
-    use source <- result.try(
-      simplifile.read(full_path)
-      |> result.map_error(fn(err) {
-        "Failed to read " <> full_path <> ": " <> simplifile.describe_error(err)
-      }),
-    )
-    prepass.parse_module(mod_name, source)
-    |> result.map(fn(pair) { #(mod_name, pair.0, pair.1) })
+  Ok(
+    list.map(sorted_paths, fn(rel) {
+      let full_path = filepath.join(base_dir, rel)
+      let mod_base = filepath.strip_extension(rel)
+      let mod_name = case mod_prefix {
+        Some(pfx) -> pfx <> "/" <> mod_base
+        None -> mod_base
+      }
+      #(mod_name, full_path)
+    }),
+  )
+}
+
+/// Read and parse a single `.gleam` module file using `prepass.parse_module`.
+pub fn parse_module_file(
+  mod_name: String,
+  full_path: String,
+) -> Result(#(String, glance.Module, PrepassResult), String) {
+  use source <- result.try(
+    simplifile.read(full_path)
     |> result.map_error(fn(err) {
-      "Failed to parse " <> full_path <> ": " <> format_glance_error(err)
-    })
+      "Failed to read " <> full_path <> ": " <> simplifile.describe_error(err)
+    }),
+  )
+  prepass.parse_module(mod_name, source)
+  |> result.map(fn(pair) { #(mod_name, pair.0, pair.1) })
+  |> result.map_error(fn(err) {
+    "Failed to parse " <> full_path <> ": " <> format_glance_error(err)
   })
 }
 
@@ -353,6 +388,50 @@ pub fn load_discovered_dependencies(
     packages_hash,
     True,
   )
+}
+
+/// Stage `package-interface` in parallel for pre-parsed dependency packages,
+/// skipping staging for packages with no parsed modules (e.g. FFI-only shims).
+pub fn stage_loaded_dependencies(
+  project_root: String,
+  entries: List(#(DiscoveredPkg, List(#(String, glance.Module, PrepassResult)))),
+  packages_hash: Option(String),
+) -> Result(List(LoadedDependency), String) {
+  cmd.parallel_try_map(entries, fn(entry) {
+    let #(pkg, modules) = entry
+    case modules {
+      [] ->
+        Ok(LoadedDependency(
+          package_name: pkg.package_name,
+          version: pkg.version,
+          package_root: pkg.package_root,
+          modules: [],
+          interface: None,
+        ))
+      _ -> {
+        let dep_staging =
+          project_root
+          |> filepath.join("build")
+          |> filepath.join(".gekko_staging_deps")
+          |> filepath.join(pkg.package_name)
+        use iface <- result.try(
+          staging.extract_package_interface_with_packages_hash(
+            pkg.package_root,
+            project_root,
+            dep_staging,
+            packages_hash,
+          ),
+        )
+        Ok(LoadedDependency(
+          package_name: pkg.package_name,
+          version: pkg.version,
+          package_root: pkg.package_root,
+          modules:,
+          interface: Some(iface),
+        ))
+      }
+    }
+  })
 }
 
 /// Like `load_discovered_dependencies`, optionally skipping the unmapped
@@ -857,27 +936,14 @@ fn validate_dependency_externals(
                     fn_def.definition.location.start,
                   )
                 let msg =
-                  "Unmapped external function "
-                  <> pkg_name
-                  <> ":"
-                  <> mod_name
-                  <> "."
-                  <> fn_name
-                  <> " at "
-                  <> pkg_name
-                  <> ":src/"
-                  <> mod_name
-                  <> ".gleam:"
-                  <> int.to_string(line)
-                  <> ":"
-                  <> int.to_string(col)
-                  <> " (add `/// @patch(\""
-                  <> mod_name
-                  <> "."
-                  <> fn_name
-                  <> "\")` in Gleam, or run `gekko shim new "
-                  <> pkg_name
-                  <> "`)"
+                  format_unmapped_external_error(
+                    pkg_name,
+                    mod_name,
+                    fn_name,
+                    line,
+                    col,
+                    None,
+                  )
                 [msg, ..err_acc]
               }
               False -> err_acc
@@ -892,7 +958,51 @@ fn validate_dependency_externals(
   }
 }
 
-fn has_erlang_or_js_external(attributes: List(glance.Attribute)) -> Bool {
+/// Format an unmapped external function diagnostic with source location and
+/// optional call-chain provenance.
+pub fn format_unmapped_external_error(
+  pkg_name: String,
+  mod_name: String,
+  fn_name: String,
+  line: Int,
+  col: Int,
+  call_chain_str: Option(String),
+) -> String {
+  let base =
+    "Unmapped external function "
+    <> pkg_name
+    <> ":"
+    <> mod_name
+    <> "."
+    <> fn_name
+    <> " at "
+    <> pkg_name
+    <> ":src/"
+    <> mod_name
+    <> ".gleam:"
+    <> int.to_string(line)
+    <> ":"
+    <> int.to_string(col)
+  let via_line = case call_chain_str {
+    Some(chain) if chain != "" -> "\n  via: " <> chain
+    _ -> ""
+  }
+  base
+  <> via_line
+  <> " (enable a companion shim in [tools.gekko.use_shims], add `/// @patch(\""
+  <> mod_name
+  <> "."
+  <> fn_name
+  <> "\")` in Gleam, or run `gekko shim inspect "
+  <> pkg_name
+  <> "` / `gekko shim new "
+  <> pkg_name
+  <> "`)"
+}
+
+/// Return True if `attributes` declares an `@external(erlang, ...)` or
+/// `@external(javascript, ...)` target.
+pub fn has_erlang_or_js_external(attributes: List(glance.Attribute)) -> Bool {
   list.any(attributes, fn(attr) {
     case attr.name, attr.arguments {
       "external", [glance.Variable(name: "erlang", ..), ..]

@@ -25,7 +25,8 @@ import project/fs
 import project/loader
 import project/moonbit_ffi
 import project/paths
-import project/prepass.{type PrepassResult}
+import project/prepass.{type PrepassResult, type TargetBranch}
+import project/text_edit
 import project/type_baseline
 import simplifile
 
@@ -43,13 +44,22 @@ pub type TranspileSummary {
   )
 }
 
+/// Options controlling project transpilation.
+pub type TranspileOptions {
+  TranspileOptions(include_tests: Bool, prune_unused: Bool)
+}
+
 /// Transpile a Gleam project at `project_root` (including `test/` modules) into
 /// a complete MoonBit workspace at `out_dir`.
 pub fn transpile_project(
   project_root: String,
   out_dir: String,
 ) -> Result(TranspileSummary, String) {
-  transpile_project_with_tests(project_root, out_dir, True)
+  transpile_project_with_options(
+    project_root,
+    out_dir,
+    TranspileOptions(include_tests: True, prune_unused: True),
+  )
 }
 
 /// Transpile a Gleam project at `project_root` into a complete MoonBit workspace
@@ -59,6 +69,20 @@ pub fn transpile_project_with_tests(
   out_dir: String,
   include_tests: Bool,
 ) -> Result(TranspileSummary, String) {
+  transpile_project_with_options(
+    project_root,
+    out_dir,
+    TranspileOptions(include_tests:, prune_unused: True),
+  )
+}
+
+/// Transpile a Gleam project at `project_root` into `out_dir` with explicit options.
+pub fn transpile_project_with_options(
+  project_root: String,
+  out_dir: String,
+  options: TranspileOptions,
+) -> Result(TranspileSummary, String) {
+  let include_tests = options.include_tests
   use ctx <- result.try(loader.load_project_context(project_root, include_tests))
   let project_name = ctx.project_name
   let version = ctx.version
@@ -81,12 +105,14 @@ pub fn transpile_project_with_tests(
   use root_moonbit_deps <- result.try(ffi_config.load_project_moonbit_deps(
     project_root,
   ))
-  use pa <- result.try(analysis.analyze_project_context(
+  let effective_prune = options.prune_unused && ctx.root_overlay.shim == None
+  use pa <- result.try(analysis.analyze_project_context_with_pruning(
     project_root,
     ctx,
     include_tests,
+    False,
     True,
-    True,
+    effective_prune,
   ))
   let overlays = pa.overlays
   let loaded_deps = pa.loaded_deps
@@ -116,6 +142,7 @@ pub fn transpile_project_with_tests(
     all_modules,
     table,
     discovered_versions,
+    pa.all_discovered_mod_keys,
   ))
 
   use _ <- result.try(validate_all_int_literals(all_modules, table))
@@ -234,6 +261,13 @@ pub fn transpile_project_with_tests(
     module_pkg_by_name,
     ir_modules,
     discovered_versions,
+  ))
+
+  use _ <- result.try(validate_reachable_dependency_externals(
+    ir_modules,
+    module_meta_by_name,
+    project_name,
+    overlays.target_branches,
   ))
 
   let missing_externals =
@@ -719,6 +753,7 @@ fn validate_overlay_matches(
   all_modules: List(#(String, String, glance.Module, PrepassResult)),
   table: symbol_table.SymbolTable,
   discovered_versions: Dict(String, String),
+  all_discovered_mod_keys: Set(String),
 ) -> Result(Nil, String) {
   let missing_shim_targets =
     list.filter_map(overlays.shims, fn(entry) {
@@ -761,12 +796,30 @@ fn validate_overlay_matches(
       }
     })
 
+  let is_pruned_known_module = fn(k: String, has_decl_suffix: Bool) {
+    let mod_key = case has_decl_suffix {
+      False -> k
+      True ->
+        case string.split(k, ".") {
+          [] | [_] -> k
+          parts ->
+            case list.reverse(parts) {
+              [_, ..rest_rev] -> string.join(list.reverse(rest_rev), ".")
+              [] -> k
+            }
+        }
+    }
+    !set.contains(mod_keys, mod_key)
+    && set.contains(all_discovered_mod_keys, mod_key)
+  }
+
   let check_keys = fn(
     entries: List(String),
     sources: Dict(String, String),
     known: Set(String),
     kind_label: String,
     entity_label: String,
+    has_decl_suffix: Bool,
   ) {
     list.filter_map(list.sort(entries, string.compare), fn(k) {
       case set.contains(known, k) {
@@ -776,7 +829,9 @@ fn validate_overlay_matches(
             Ok(#(pkg, _)) -> set.contains(missing_shim_targets, pkg)
             Error(_) -> False
           }
-          case targets_missing_pkg {
+          case
+            targets_missing_pkg || is_pruned_known_module(k, has_decl_suffix)
+          {
             True -> Error(Nil)
             False -> {
               let src = dict.get(sources, k) |> result.unwrap("root")
@@ -814,6 +869,7 @@ fn validate_overlay_matches(
       fn_keys,
       "override",
       "function",
+      True,
     )
   let e_tys =
     check_keys(
@@ -822,6 +878,7 @@ fn validate_overlay_matches(
       type_keys,
       "type_override",
       "type",
+      True,
     )
   let e_g_tys =
     check_keys(
@@ -830,6 +887,7 @@ fn validate_overlay_matches(
       type_keys,
       "gleam_type_patch",
       "type",
+      True,
     )
   let e_mods =
     check_keys(
@@ -838,6 +896,7 @@ fn validate_overlay_matches(
       mod_keys,
       "patch",
       "module",
+      False,
     )
   let e_mirrors =
     dict.to_list(overlays.patch_mirrors)
@@ -852,7 +911,9 @@ fn validate_overlay_matches(
             Ok(#(pkg, _)) -> set.contains(missing_shim_targets, pkg)
             Error(_) -> False
           }
-          case targets_missing_pkg {
+          case
+            targets_missing_pkg || is_pruned_known_module(target_mod_key, False)
+          {
             True -> Error(Nil)
             False -> {
               let src =
@@ -910,6 +971,108 @@ fn single_file_migration_hint(
       <> " or run 'gekko shim migrate')"
     }
     Error(_) -> ""
+  }
+}
+
+fn validate_reachable_dependency_externals(
+  ir_modules: List(lower_ir.IrModule),
+  module_meta_by_name: Dict(String, #(String, glance.Module, String)),
+  project_name: String,
+  target_branches: Dict(String, TargetBranch),
+) -> Result(Nil, String) {
+  let rev_errors =
+    list.fold(ir_modules, [], fn(acc, ir_mod) {
+      let mod_name = ir_mod.module_name
+      case dict.get(module_meta_by_name, mod_name) {
+        Error(_) -> acc
+        Ok(#(pkg_name, ast_mod, cleaned_src)) ->
+          case pkg_name == project_name {
+            True -> acc
+            False -> {
+              let branch =
+                symbol_table.resolve_target_branch(
+                  pkg_name,
+                  mod_name,
+                  target_branches,
+                )
+              let active_ast_fns =
+                list.filter(ast_mod.functions, fn(fn_def) {
+                  !symbol_table.is_excluded_for_branch(
+                    fn_def.attributes,
+                    branch,
+                  )
+                })
+              let ast_by_name =
+                list.fold(active_ast_fns, dict.new(), fn(m, fn_def) {
+                  dict.insert(m, fn_def.definition.name, fn_def)
+                })
+              let fn_infos =
+                list.fold(ir_mod.functions, dict.new(), fn(m, ir_fn) {
+                  let info =
+                    symbol_table.FunctionInfo(
+                      module: mod_name,
+                      name: ir_fn.unmangled_name,
+                      publicity: ir_fn.publicity,
+                      arity: list.length(ir_fn.params),
+                      parameters: [],
+                      return_type: None,
+                      resolved: None,
+                      ffi: ir_fn.ffi,
+                      has_erlang_or_js_external: False,
+                      has_gleam_body: ir_fn.body != [],
+                    )
+                  dict.insert(m, ir_fn.unmangled_name, info)
+                })
+              let reachable =
+                symbol_table.reachable_private_functions_for_branch(
+                  ast_mod,
+                  fn_infos,
+                  branch,
+                )
+              list.fold(ir_mod.functions, acc, fn(err_acc, ir_fn) {
+                let fn_name = ir_fn.unmangled_name
+                case
+                  set.contains(reachable, fn_name)
+                  && ir_fn.ffi == None
+                  && ir_fn.body == []
+                {
+                  False -> err_acc
+                  True ->
+                    case dict.get(ast_by_name, fn_name) {
+                      Error(_) -> err_acc
+                      Ok(ast_fn) ->
+                        case
+                          loader.has_erlang_or_js_external(ast_fn.attributes)
+                        {
+                          False -> err_acc
+                          True -> {
+                            let #(line, col) =
+                              text_edit.byte_offset_to_line_col(
+                                cleaned_src,
+                                ast_fn.definition.location.start,
+                              )
+                            let msg =
+                              loader.format_unmapped_external_error(
+                                pkg_name,
+                                mod_name,
+                                fn_name,
+                                line,
+                                col,
+                                None,
+                              )
+                            [msg, ..err_acc]
+                          }
+                        }
+                    }
+                }
+              })
+            }
+          }
+      }
+    })
+  case rev_errors {
+    [] -> Ok(Nil)
+    _ -> Error(string.join(list.reverse(rev_errors), "\n"))
   }
 }
 

@@ -1126,3 +1126,123 @@ pub fn needs_moon_update_detection_test() {
   )
   assert !cmd.needs_moon_update("error: type mismatch in app/app.mbt:14:5")
 }
+
+pub fn early_module_reachability_prunes_unused_deps_and_defers_validation_test() {
+  let root = "build/test_fixtures/early_prune_app"
+  let out_dir = filepath.join(root, "build/moonbit")
+  let used_dir = filepath.join(root, "deps/used_dep")
+  let trans_dir = filepath.join(root, "deps/trans_dep")
+  let unused_dir = filepath.join(root, "deps/unused_dep")
+  let shim_dir = filepath.join(root, "deps/gekko_used_dep")
+  let _ = simplifile.delete(file_or_dir_at: root)
+
+  assert simplifile.create_directory_all(filepath.join(root, "src")) == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(used_dir, "src/used"))
+    == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(trans_dir, "src"))
+    == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(unused_dir, "src"))
+    == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(shim_dir, "src"))
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(trans_dir, "gleam.toml"),
+      contents: "name = \"trans_dep\"\nversion = \"0.1.0\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(trans_dir, "src/trans_dep.gleam"),
+      contents: "pub fn offset() -> Int { 10 }\n",
+    )
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(used_dir, "gleam.toml"),
+      contents: "name = \"used_dep\"\nversion = \"0.1.0\"\n[dependencies]\ntrans_dep = { path = \"../trans_dep\" }\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(used_dir, "src/used/core.gleam"),
+      contents: "import trans_dep\npub fn compute(x: Int) -> Int { x + trans_dep.offset() }\n",
+    )
+    == Ok(Nil)
+  // Unused module inside used_dep with an unmapped external must be pruned
+  assert simplifile.write(
+      to: filepath.join(used_dir, "src/used/dead_mod.gleam"),
+      contents: "@external(erlang, \"dead\", \"nope\")\npub fn nope() -> Int\n",
+    )
+    == Ok(Nil)
+
+  // Completely unused dependency with an unmapped external must not be staged or validated
+  assert simplifile.write(
+      to: filepath.join(unused_dir, "gleam.toml"),
+      contents: "name = \"unused_dep\"\nversion = \"0.1.0\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(unused_dir, "src/unused_dep.gleam"),
+      contents: "@external(erlang, \"unused\", \"boom\")\npub fn boom() -> Int\n",
+    )
+    == Ok(Nil)
+
+  // Companion shim targeting the pruned module used/dead_mod must not trigger unmatched errors
+  assert simplifile.write(
+      to: filepath.join(shim_dir, "gleam.toml"),
+      contents: "name = \"gekko_used_dep\"\nversion = \"0.1.0\"\n[dependencies]\nused_dep = { path = \"../used_dep\" }\n[tools.gekko.shim_for]\npackage = \"used_dep\"\nversion = \">= 0.1.0\"\n[tools.gekko.overrides.\"used_dep:used/dead_mod.nope\"]\npackage = \"gprelude\"\nfunction = \"ignore\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(shim_dir, "src/gekko_used_dep.gleam"),
+      contents: "pub const target = \"used_dep\"\n",
+    )
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(root, "gleam.toml"),
+      contents: "name = \"early_prune_app\"\nversion = \"0.1.0\"\n[dependencies]\nused_dep = { path = \"deps/used_dep\" }\nunused_dep = { path = \"deps/unused_dep\" }\ngekko_used_dep = { path = \"deps/gekko_used_dep\" }\n[tools.gekko.use_shims]\nused_dep = \"gekko_used_dep\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(root, "src/early_prune_app.gleam"),
+      contents: "import used/core\npub fn main() -> Int { core.compute(5) }\n",
+    )
+    == Ok(Nil)
+
+  let assert Ok(summary) = workspace.transpile_project(root, out_dir)
+  assert list.contains(summary.emitted_modules, "used/core")
+  assert list.contains(summary.emitted_modules, "trans_dep")
+  assert !list.contains(summary.emitted_modules, "used/dead_mod")
+  assert !list.contains(summary.emitted_modules, "unused_dep")
+  assert simplifile.is_directory(filepath.join(
+      root,
+      "build/.gekko_staging_deps/unused_dep",
+    ))
+    != Ok(True)
+
+  // Typo targeting a nonexistent module still errors even with pruning enabled
+  assert simplifile.write(
+      to: filepath.join(shim_dir, "gleam.toml"),
+      contents: "name = \"gekko_used_dep\"\nversion = \"0.1.0\"\n[dependencies]\nused_dep = { path = \"../used_dep\" }\n[tools.gekko.shim_for]\npackage = \"used_dep\"\nversion = \">= 0.1.0\"\n[tools.gekko.overrides.\"used_dep:used/no_such_mod.nope\"]\npackage = \"gprelude\"\nfunction = \"ignore\"\n",
+    )
+    == Ok(Nil)
+  let assert Error(typo_err) = workspace.transpile_project(root, out_dir)
+  assert string.contains(typo_err, "used/no_such_mod.nope")
+
+  // --no-prune (prune_unused: False) validates all modules and catches unused_dep
+  assert simplifile.write(
+      to: filepath.join(shim_dir, "gleam.toml"),
+      contents: "name = \"gekko_used_dep\"\nversion = \"0.1.0\"\n[dependencies]\nused_dep = { path = \"../used_dep\" }\n[tools.gekko.shim_for]\npackage = \"used_dep\"\nversion = \">= 0.1.0\"\n",
+    )
+    == Ok(Nil)
+  let assert Error(unpruned_err) =
+    workspace.transpile_project_with_options(
+      root,
+      out_dir,
+      workspace.TranspileOptions(include_tests: True, prune_unused: False),
+    )
+  assert string.contains(unpruned_err, "unused_dep:unused_dep.boom")
+
+  let _ = simplifile.delete(file_or_dir_at: root)
+  Nil
+}

@@ -150,79 +150,6 @@ pub fn transpile_project_with_options(
 
   use _ <- result.try(validate_all_int_literals(all_modules, table))
 
-  use _ <- result.try(
-    simplifile.create_directory_all(out_dir)
-    |> result.map_error(fn(err) {
-      "Failed to create output workspace "
-      <> out_dir
-      <> ": "
-      <> simplifile.describe_error(err)
-    }),
-  )
-
-  let moon_mod_src =
-    pkg_config.emit_moon_mod_with_deps(project_name, version, moonbit_deps)
-  use _ <- result.try(fs.write_text_if_changed(
-    filepath.join(out_dir, "moon.mod"),
-    moon_mod_src,
-  ))
-
-  let gprelude_dir = filepath.join(out_dir, "gprelude")
-  let gprelude_pkg_src = prelude_runtime.moon_pkg()
-  let gprelude_mbt_src = prelude_runtime.gprelude_mbt()
-  use _ <- result.try(fs.write_text_if_changed(
-    filepath.join(gprelude_dir, "moon.pkg"),
-    gprelude_pkg_src,
-  ))
-  use _ <- result.try(fs.write_text_if_changed(
-    filepath.join(gprelude_dir, "gprelude.mbt"),
-    gprelude_mbt_src,
-  ))
-
-  let module_pkg_dirs =
-    list.map(non_mirror_modules, fn(entry) {
-      dict.get(resolved_pkg_dirs, entry.1)
-      |> result.unwrap(pkg_config.module_to_pkg_dir(entry.1))
-    })
-  let base_reserved =
-    ["gprelude", ..module_pkg_dirs]
-    |> set.from_list
-
-  use #(copied_dep_pkgs, reserved_after_deps) <- result.try(
-    list.try_fold(loaded_deps, #([], base_reserved), fn(acc, dep) {
-      let #(pkgs_acc, cur_reserved) = acc
-      use dep_pkgs <- result.try(
-        moonbit_ffi.copy_local_packages_for_package_excluding(
-          dep.package_root,
-          dep.package_name,
-          project_name,
-          out_dir,
-          cur_reserved,
-          overlays.patched_source_files,
-        ),
-      )
-      let next_reserved = list.fold(dep_pkgs, cur_reserved, set.insert)
-      Ok(#(list.append(pkgs_acc, dep_pkgs), next_reserved))
-    }),
-  )
-
-  use root_moonbit_packages <- result.try(
-    moonbit_ffi.copy_local_packages_for_package_excluding(
-      project_root,
-      project_name,
-      project_name,
-      out_dir,
-      reserved_after_deps,
-      overlays.patched_source_files,
-    ),
-  )
-  let local_moonbit_packages =
-    list.append(copied_dep_pkgs, root_moonbit_packages)
-    |> list.sort(string.compare)
-  let local_pkg_set = set.from_list(local_moonbit_packages)
-  let all_local_pkgs =
-    set.union(local_pkg_set, set.from_list(["gprelude", ..module_pkg_dirs]))
-
   let patch_mirrors =
     list.fold(all_modules, dict.new(), fn(acc, entry) {
       let #(_, mod_name, _, pre) = entry
@@ -301,6 +228,87 @@ pub fn transpile_project_with_options(
     Some(reach_report),
   ))
 
+  use _ <- result.try(
+    simplifile.create_directory_all(out_dir)
+    |> result.map_error(fn(err) {
+      "Failed to create output workspace "
+      <> out_dir
+      <> ": "
+      <> simplifile.describe_error(err)
+    }),
+  )
+
+  let moon_mod_src =
+    pkg_config.emit_moon_mod_with_deps(project_name, version, moonbit_deps)
+  use _ <- result.try(fs.write_text_if_changed(
+    filepath.join(out_dir, "moon.mod"),
+    moon_mod_src,
+  ))
+
+  let gprelude_dir = filepath.join(out_dir, "gprelude")
+  let gprelude_pkg_src = prelude_runtime.moon_pkg()
+  let gprelude_mbt_src = prelude_runtime.gprelude_mbt()
+  use _ <- result.try(fs.write_text_if_changed(
+    filepath.join(gprelude_dir, "moon.pkg"),
+    gprelude_pkg_src,
+  ))
+  use _ <- result.try(fs.write_text_if_changed(
+    filepath.join(gprelude_dir, "gprelude.mbt"),
+    gprelude_mbt_src,
+  ))
+
+  let emitted_pkg_dirs_map =
+    list.fold(ir_modules, dict.new(), fn(acc, ir_mod) {
+      let mod_name = ir_mod.module_name
+      let pkg_dir =
+        dict.get(resolved_pkg_dirs, mod_name)
+        |> result.unwrap(pkg_config.module_to_pkg_dir(mod_name))
+      dict.insert(acc, mod_name, pkg_dir)
+    })
+  let module_pkg_dirs =
+    list.map(ir_modules, fn(ir_mod) {
+      dict.get(emitted_pkg_dirs_map, ir_mod.module_name)
+      |> result.unwrap(pkg_config.module_to_pkg_dir(ir_mod.module_name))
+    })
+  let base_reserved =
+    ["gprelude", ..module_pkg_dirs]
+    |> set.from_list
+
+  use #(copied_dep_pkgs, reserved_after_deps) <- result.try(
+    list.try_fold(loaded_deps, #([], base_reserved), fn(acc, dep) {
+      let #(pkgs_acc, cur_reserved) = acc
+      use dep_pkgs <- result.try(
+        moonbit_ffi.copy_local_packages_for_package_excluding(
+          dep.package_root,
+          dep.package_name,
+          project_name,
+          out_dir,
+          cur_reserved,
+          overlays.patched_source_files,
+        ),
+      )
+      let next_reserved = list.fold(dep_pkgs, cur_reserved, set.insert)
+      Ok(#(list.append(pkgs_acc, dep_pkgs), next_reserved))
+    }),
+  )
+
+  use root_moonbit_packages <- result.try(
+    moonbit_ffi.copy_local_packages_for_package_excluding(
+      project_root,
+      project_name,
+      project_name,
+      out_dir,
+      reserved_after_deps,
+      overlays.patched_source_files,
+    ),
+  )
+  let local_moonbit_packages =
+    list.append(copied_dep_pkgs, root_moonbit_packages)
+    |> list.sort(string.compare)
+  let local_pkg_set = set.from_list(local_moonbit_packages)
+  let all_local_pkgs =
+    set.union(local_pkg_set, set.from_list(["gprelude", ..module_pkg_dirs]))
+
   let missing_externals =
     collect_missing_externals(ir_modules, module_pkg_by_name, project_name)
   let abs_root_slash = paths.absolute(project_root) <> "/"
@@ -315,11 +323,11 @@ pub fn transpile_project_with_options(
           Some(table),
           ffi_metadata,
           project_bounds,
-          resolved_pkg_dirs,
+          emitted_pkg_dirs_map,
         )
       let is_main = moonbit.module_has_main(ir_mod)
       let pkg_dir =
-        dict.get(resolved_pkg_dirs, mod_name)
+        dict.get(emitted_pkg_dirs_map, mod_name)
         |> result.unwrap(pkg_config.module_to_pkg_dir(mod_name))
       let target_dir = filepath.join(out_dir, pkg_dir)
       let mbt_stem = filepath.base_name(pkg_dir)
@@ -339,7 +347,7 @@ pub fn transpile_project_with_options(
         mod_name,
         imports,
         mod_patches,
-        resolved_pkg_dirs,
+        emitted_pkg_dirs_map,
       ))
 
       let moon_pkg_src =
@@ -430,7 +438,7 @@ pub fn transpile_project_with_options(
     out_dir:,
     emitted_modules: list.reverse(rev_emitted),
     local_moonbit_packages:,
-    module_pkg_dirs: resolved_pkg_dirs,
+    module_pkg_dirs: emitted_pkg_dirs_map,
     missing_externals:,
     warnings: version_warnings,
     pruned_modules:,
@@ -479,14 +487,15 @@ fn clean_stale_generated_dirs(
 
   let protected =
     [
-      "", ".", "..", "_build", ".mooncakes", "gprelude", ".gekko_generated",
-      diagnostics.sourcemap_filename,
+      "", ".", "..", "_build", ".mooncakes", "gprelude", "interface", "gen",
+      "world", ".gekko_generated", diagnostics.sourcemap_filename,
     ]
     |> set.from_list
   let keep = set.union(protected, set.from_list(new_generated_dirs))
+  let on_disk_generated = find_generated_pkg_dirs(out_dir, protected)
 
   let stale =
-    list.append(from_manifest, legacy_test_dirs)
+    list.flatten([from_manifest, legacy_test_dirs, on_disk_generated])
     |> set.from_list
     |> set.to_list
     |> list.filter(fn(dir) { !set.contains(keep, dir) })
@@ -529,6 +538,56 @@ fn clean_stale_generated_dirs(
     _ -> string.join(new_generated_dirs, "\n") <> "\n"
   }
   fs.write_text_if_changed(manifest_path, manifest_body)
+}
+
+fn find_generated_pkg_dirs(
+  out_dir: String,
+  protected: Set(String),
+) -> List(String) {
+  case simplifile.read_directory(at: out_dir) {
+    Error(_) -> []
+    Ok(entries) ->
+      list.flat_map(entries, fn(entry) {
+        case set.contains(protected, entry) {
+          True -> []
+          False -> {
+            let full = filepath.join(out_dir, entry)
+            case simplifile.is_directory(full) {
+              Ok(True) -> collect_generated_pkg_dirs(full, entry)
+              _ -> []
+            }
+          }
+        }
+      })
+  }
+}
+
+fn collect_generated_pkg_dirs(dir: String, rel_prefix: String) -> List(String) {
+  case simplifile.read_directory(at: dir) {
+    Error(_) -> []
+    Ok(entries) -> {
+      let moon_pkg = filepath.join(dir, "moon.pkg")
+      let here = case fs.has_generated_marker(moon_pkg) {
+        True -> [rel_prefix]
+        False -> []
+      }
+      let nested =
+        list.flat_map(entries, fn(entry) {
+          case entry == "_build" || entry == ".mooncakes" {
+            True -> []
+            False -> {
+              let full = filepath.join(dir, entry)
+              case simplifile.is_directory(full) {
+                Ok(True) ->
+                  collect_generated_pkg_dirs(full, rel_prefix <> "/" <> entry)
+                _ -> []
+              }
+            }
+          }
+        })
+      list.append(here, nested)
+    }
+  }
 }
 
 fn find_pkg_dirs_under(dir: String, rel_prefix: String) -> List(String) {

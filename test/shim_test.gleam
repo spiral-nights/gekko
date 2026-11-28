@@ -2210,3 +2210,154 @@ fn is_error(res: Result(a, b)) -> Bool {
     Error(_) -> True
   }
 }
+
+pub fn reachability_aware_shim_inspect_and_used_scaffolding_test() {
+  let base = "build/test_fixtures/shim_reach_cli"
+  let dep_dir = filepath.join(base, "deps/ext_pkg")
+  let dep2_dir = filepath.join(base, "deps/other_pkg")
+  let app_dir = filepath.join(base, "app")
+  let _ = simplifile.delete(file_or_dir_at: base)
+
+  assert simplifile.create_directory_all(filepath.join(dep_dir, "src/ext"))
+    == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(dep2_dir, "src"))
+    == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(app_dir, "src"))
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(dep_dir, "gleam.toml"),
+      contents: "name = \"ext_pkg\"\nversion = \"1.0.0\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(dep_dir, "src/ext/used.gleam"),
+      contents: "pub type UsedOpaque\npub type UnusedOpaque\n\n@external(erlang, \"e\", \"used_leaf\")\npub fn used_leaf(x: Int) -> Int\n\npub fn call_used(x: Int) -> Int { used_leaf(x) }\n\n@external(erlang, \"e\", \"unused_in_mod\")\npub fn unused_in_mod(u: UnusedOpaque) -> Int\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(dep_dir, "src/ext/unused_mod.gleam"),
+      contents: "@external(erlang, \"e\", \"dead_mod_fn\")\npub fn dead_mod_fn() -> Int\n",
+    )
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(dep2_dir, "gleam.toml"),
+      contents: "name = \"other_pkg\"\nversion = \"1.0.0\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(dep2_dir, "src/other_pkg.gleam"),
+      contents: "@external(erlang, \"o\", \"other_used\")\npub fn other_used() -> Int\n@external(erlang, \"o\", \"other_dead\")\npub fn other_dead() -> Int\n",
+    )
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(app_dir, "gleam.toml"),
+      contents: "name = \"app\"\nversion = \"0.1.0\"\n[dependencies]\next_pkg = { path = \"../deps/ext_pkg\" }\nother_pkg = { path = \"../deps/other_pkg\" }\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(app_dir, "src/app.gleam"),
+      contents: "import ext/used\nimport other_pkg\npub fn main(h: used.UsedOpaque) -> Int {\n  let _ = h\n  used.call_used(1) + other_pkg.other_used()\n}\n",
+    )
+    == Ok(Nil)
+
+  // 1. inspect_package(app_dir, Some("ext_pkg")) splits USED vs UNUSED + call chain
+  let assert Ok(rep_ext) = shim_cli.inspect_package(app_dir, Some("ext_pkg"))
+  assert string.contains(rep_ext, "Reachable modules: 1 / 2")
+  assert string.contains(
+    rep_ext,
+    "Missing external functions — USED by this project (1) [required]:",
+  )
+  assert string.contains(
+    rep_ext,
+    "via: app.main -> ext/used.call_used -> ext/used.used_leaf",
+  )
+  assert string.contains(
+    rep_ext,
+    "Missing external functions — UNUSED by this project (2) [pruned]:",
+  )
+  assert string.contains(rep_ext, "ext/used.unused_in_mod")
+  assert string.contains(rep_ext, "ext/unused_mod.dead_mod_fn")
+  assert string.contains(rep_ext, "ext/used.UnusedOpaque (unused — pruned)")
+
+  // 2. inspect_package(app_dir, None) in an app inspects all deps with missing externals
+  let assert Ok(rep_all) = shim_cli.inspect_package(app_dir, None)
+  assert string.contains(rep_all, "Shim inspection for ext_pkg")
+  assert string.contains(rep_all, "Shim inspection for other_pkg")
+  assert string.contains(rep_all, "other_pkg.other_used")
+
+  // 3. new_shim_with_options(..., GleamShim, used_only: True) scaffolds ONLY used functions
+  let gleam_shim_out = filepath.join(base, "gekko_ext_gleam")
+  let assert Ok(_) =
+    shim_cli.new_shim_with_options(
+      app_dir,
+      "ext_pkg",
+      Some(gleam_shim_out),
+      shim_cli.GleamShim,
+      True,
+    )
+  let assert Ok(g_used_src) =
+    simplifile.read(filepath.join(
+      gleam_shim_out,
+      "src/gekko_ext_gleam/ext/used.gleam",
+    ))
+  assert string.contains(g_used_src, "/// @patch(\"ext/used.used_leaf\")")
+  assert !string.contains(g_used_src, "unused_in_mod")
+  assert simplifile.is_file(filepath.join(
+      gleam_shim_out,
+      "src/gekko_ext_gleam/ext/unused_mod.gleam",
+    ))
+    != Ok(True)
+
+  // 4. new_shim_with_options(..., MoonBitShim, used_only: True) scaffolds ONLY used functions & types
+  let mbt_shim_out = filepath.join(base, "gekko_ext_mbt")
+  let assert Ok(_) =
+    shim_cli.new_shim_with_options(
+      app_dir,
+      "ext_pkg",
+      Some(mbt_shim_out),
+      shim_cli.MoonBitShim,
+      True,
+    )
+  let assert Ok(m_used_src) =
+    simplifile.read(filepath.join(mbt_shim_out, "patches/ext/used/used.mbt"))
+  assert string.contains(m_used_src, "UsedOpaque")
+  assert string.contains(m_used_src, "pub fn used_leaf(")
+  assert !string.contains(m_used_src, "UnusedOpaque")
+  assert !string.contains(m_used_src, "unused_in_mod")
+  assert simplifile.is_file(filepath.join(
+      mbt_shim_out,
+      "patches/ext/unused_mod/unused_mod.mbt",
+    ))
+    != Ok(True)
+
+  // 5. patch_module_with_options(..., MoonBitShim, used_only: True) scaffolds only used fn in module
+  let assert Ok(_) =
+    shim_cli.patch_module_with_options(
+      app_dir,
+      "ext/used",
+      shim_cli.MoonBitShim,
+      True,
+    )
+  let assert Ok(app_mbt_patch) =
+    simplifile.read(filepath.join(app_dir, "patches/ext/used/used.mbt"))
+  assert string.contains(app_mbt_patch, "pub fn used_leaf(")
+  assert !string.contains(app_mbt_patch, "unused_in_mod")
+
+  // 6. patch_used(..., GleamShim) scaffolds reachable missing functions across all deps
+  let assert Ok(patch_used_msg) =
+    shim_cli.patch_used(app_dir, shim_cli.GleamShim)
+  assert string.contains(patch_used_msg, "other_pkg.other_used")
+  let assert Ok(other_gleam_shim) =
+    simplifile.read(filepath.join(app_dir, "src/app/shims/other_pkg.gleam"))
+  assert string.contains(
+    other_gleam_shim,
+    "/// @patch(\"other_pkg:other_pkg.other_used\")",
+  )
+  assert !string.contains(other_gleam_shim, "other_dead")
+
+  let _ = simplifile.delete(file_or_dir_at: base)
+  Nil
+}

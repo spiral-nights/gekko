@@ -843,18 +843,24 @@ pub fn cli_parse_args_help_and_version_test() {
       package: "simplifile",
       out: Some("out_shim"),
       moonbit: False,
+      used_only: False,
     ))
-  assert gekko.parse_args(["shim", "new", "simplifile", "--moonbit"])
+  assert gekko.parse_args(["shim", "new", "simplifile", "--moonbit", "--used"])
     == Ok(gekko.ShimNewAction(
       root: ".",
       package: "simplifile",
       out: None,
       moonbit: True,
+      used_only: True,
     ))
   assert gekko.parse_args(["shim", "init", "--root", "shim_repo"])
-    == Ok(gekko.ShimInitAction(root: "shim_repo", moonbit: False))
-  assert gekko.parse_args(["shim", "init", "--moonbit"])
-    == Ok(gekko.ShimInitAction(root: ".", moonbit: True))
+    == Ok(gekko.ShimInitAction(
+      root: "shim_repo",
+      moonbit: False,
+      used_only: False,
+    ))
+  assert gekko.parse_args(["shim", "init", "--moonbit", "--used"])
+    == Ok(gekko.ShimInitAction(root: ".", moonbit: True, used_only: True))
   assert gekko.parse_args(["shim", "patch", "gleam/dict.get"])
     == Ok(gekko.ShimPatchDeclAction(
       root: ".",
@@ -872,15 +878,23 @@ pub fn cli_parse_args_help_and_version_test() {
       root: ".",
       module: "gleam/dict",
       moonbit: False,
+      used_only: False,
     ))
   assert gekko.parse_args([
-      "shim", "patch", "--module", "gleam/dict", "--moonbit",
+      "shim", "patch", "--module", "gleam/dict", "--moonbit", "--used",
     ])
     == Ok(gekko.ShimPatchModuleAction(
       root: ".",
       module: "gleam/dict",
       moonbit: True,
+      used_only: True,
     ))
+  assert gekko.parse_args(["shim", "patch", "--used", "--moonbit"])
+    == Ok(gekko.ShimPatchUsedAction(root: ".", moonbit: True))
+  assert gekko.parse_args(["shim", "patch", "--used"])
+    == Ok(gekko.ShimPatchUsedAction(root: ".", moonbit: False))
+  let assert Error(_) =
+    gekko.parse_args(["shim", "patch", "gleam/dict.get", "--used"])
   assert gekko.parse_args(["shim", "migrate"])
     == Ok(gekko.ShimMigrateAction(root: "."))
   assert gekko.parse_args(["shim", "sync"])

@@ -136,10 +136,33 @@ pub fn render_new_gleam_shim_files(
   target_pkg: String,
   target_ir_mods: List(IrModule),
 ) -> List(#(String, String)) {
+  render_new_gleam_shim_files_filtered(
+    ws,
+    shim_name,
+    target_pkg,
+    target_ir_mods,
+    None,
+  )
+}
+
+pub fn render_new_gleam_shim_files_filtered(
+  ws: ProjectAnalysis,
+  shim_name: String,
+  target_pkg: String,
+  target_ir_mods: List(IrModule),
+  only_fns: Option(Set(#(String, String))),
+) -> List(#(String, String)) {
   let allowed_pkgs = set.from_list(["", "gleam", shim_name, target_pkg])
   target_ir_mods
   |> list.flat_map(fn(ir_mod) {
-    let missing_fns = list.filter(ir_mod.functions, ir_util.needs_shim)
+    let missing_fns =
+      list.filter(ir_mod.functions, fn(ir_fn) {
+        ir_util.needs_shim(ir_fn)
+        && case only_fns {
+          None -> True
+          Some(kept) -> set.contains(kept, #(ir_mod.module_name, ir_fn.name))
+        }
+      })
     case missing_fns {
       [] -> []
       _ -> {

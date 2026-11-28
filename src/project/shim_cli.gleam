@@ -12,6 +12,7 @@ import gleam/set
 import gleam/string
 import lower/ir.{type IrModule}
 import lower/ir_util
+import lower/reachability
 import project/analysis.{type ProjectAnalysis}
 import project/ffi_config
 import project/fs
@@ -29,20 +30,31 @@ pub type ShimStyle {
 }
 
 type ShimWorkspace {
-  ShimWorkspace(analysis: ProjectAnalysis, project_bounds: ProjectTraitBounds)
+  ShimWorkspace(
+    project_root: String,
+    analysis: ProjectAnalysis,
+    project_bounds: ProjectTraitBounds,
+    reachability: reachability.ReachabilityReport,
+  )
 }
 
 type UnmappedType {
   UnmappedType(
     mod_name: String,
     type_name: String,
+    ir_type_name: String,
     type_params: List(String),
     publicity: glance.Publicity,
   )
 }
 
 type MissingFn {
-  MissingFn(mod_name: String, fn_name: String, stub_block: String)
+  MissingFn(
+    mod_name: String,
+    fn_name: String,
+    ir_fn_name: String,
+    stub_block: String,
+  )
 }
 
 /// Inspect a shim repository (defaulting to `[tools.gekko.shim_for]`) or a
@@ -52,7 +64,50 @@ pub fn inspect_package(
   target_pkg_opt: Option(String),
 ) -> Result(String, String) {
   use ws <- result.try(load_shim_workspace(project_root))
-  use target_pkg <- result.try(resolve_target_pkg(ws, target_pkg_opt))
+  let is_app = ws.analysis.root_overlay.shim == None
+  case target_pkg_opt, is_app {
+    None, True -> inspect_all_dependencies(ws)
+    _, _ -> {
+      use target_pkg <- result.try(resolve_target_pkg(ws, target_pkg_opt))
+      Ok(render_inspect_report(ws, target_pkg, is_app))
+    }
+  }
+}
+
+fn inspect_all_dependencies(ws: ShimWorkspace) -> Result(String, String) {
+  let dep_pkgs =
+    dict.keys(ws.analysis.discovered_versions)
+    |> list.filter(fn(pkg) { pkg != ws.analysis.project_name })
+    |> list.sort(string.compare)
+  let reports =
+    list.filter_map(dep_pkgs, fn(dep_pkg) {
+      let target_ir_mods =
+        list.filter(ws.analysis.ir_modules, fn(m) {
+          dict.get(ws.analysis.module_pkg_by_name, m.module_name) == Ok(dep_pkg)
+        })
+      let missing_fns = collect_missing_fns(ws, target_ir_mods)
+      let unmapped_types =
+        collect_unmapped_types(
+          ws.analysis.overlays.gleam_type_patches,
+          dep_pkg,
+          target_ir_mods,
+        )
+      case missing_fns, unmapped_types {
+        [], [] -> Error(Nil)
+        _, _ -> Ok(render_inspect_report(ws, dep_pkg, True))
+      }
+    })
+  case reports {
+    [] -> Ok("All dependencies are covered (0 missing external functions).")
+    _ -> Ok(string.join(reports, "\n\n"))
+  }
+}
+
+fn render_inspect_report(
+  ws: ShimWorkspace,
+  target_pkg: String,
+  is_app: Bool,
+) -> String {
   let target_ver =
     dict.get(ws.analysis.discovered_versions, target_pkg)
     |> result.unwrap("unknown")
@@ -86,7 +141,7 @@ pub fn inspect_package(
   let unmatched = count_unmatched_entries(ws, target_pkg)
   let drift_status = case
     type_baseline.check_baselines(
-      project_root,
+      ws.project_root,
       ws.analysis.module_pkg_by_name,
       ws.analysis.ir_modules,
       ws.analysis.discovered_versions,
@@ -102,6 +157,20 @@ pub fn inspect_package(
         None -> ""
       }
     _ -> ""
+  }
+  let reach_line = case is_app {
+    False -> ""
+    True -> {
+      let reachable_mods =
+        list.count(target_ir_mods, fn(m) {
+          set.contains(ws.reachability.reachable_modules, m.module_name)
+        })
+      "  Reachable modules: "
+      <> int.to_string(reachable_mods)
+      <> " / "
+      <> int.to_string(list.length(target_ir_mods))
+      <> "\n"
+    }
   }
 
   let header =
@@ -119,6 +188,7 @@ pub fn inspect_package(
     <> " types, "
     <> int.to_string(patched_fns)
     <> " functions)\n"
+    <> reach_line
     <> "  Unmatched entries: "
     <> int.to_string(list.length(unmatched))
     <> "\n"
@@ -134,7 +204,17 @@ pub fn inspect_package(
             [] -> ""
             ps -> "(" <> string.join(ps, ", ") <> ")"
           }
-          "  - " <> t.mod_name <> "." <> t.type_name <> params
+          let prune_note = case
+            is_app
+            && !set.contains(ws.reachability.reachable_types, #(
+              t.mod_name,
+              t.ir_type_name,
+            ))
+          {
+            True -> " (unused — pruned)"
+            False -> ""
+          }
+          "  - " <> t.mod_name <> "." <> t.type_name <> params <> prune_note
         })
       "\nZero-variant external types ("
       <> int.to_string(list.length(tys))
@@ -143,15 +223,68 @@ pub fn inspect_package(
     }
   }
 
-  let fns_section = case missing_fns {
-    [] -> "\nMissing external functions: none"
-    fns -> {
+  let fns_section = case is_app, missing_fns {
+    _, [] -> "\nMissing external functions: none"
+    False, fns -> {
       let lines =
         list.map(fns, fn(f) { "  - " <> f.mod_name <> "." <> f.fn_name })
       "\nMissing external functions ("
       <> int.to_string(list.length(fns))
       <> "):\n"
       <> string.join(lines, "\n")
+    }
+    True, fns -> {
+      let #(used_fns, unused_fns) =
+        list.partition(fns, fn(f) {
+          set.contains(ws.reachability.reachable_fns, #(
+            f.mod_name,
+            f.ir_fn_name,
+          ))
+        })
+      let used_block = case used_fns {
+        [] ->
+          "\nMissing external functions — USED by this project (0) [required]: none"
+        _ -> {
+          let lines =
+            list.map(used_fns, fn(f) {
+              let base = "  - " <> f.mod_name <> "." <> f.fn_name
+              case
+                reachability.call_chain(
+                  ws.reachability,
+                  f.mod_name,
+                  f.ir_fn_name,
+                )
+              {
+                [] -> base
+                chain ->
+                  base
+                  <> "\n      via: "
+                  <> string.join(
+                    list.map(chain, fn(s) { s.0 <> "." <> s.1 }),
+                    " -> ",
+                  )
+              }
+            })
+          "\nMissing external functions — USED by this project ("
+          <> int.to_string(list.length(used_fns))
+          <> ") [required]:\n"
+          <> string.join(lines, "\n")
+        }
+      }
+      let unused_block = case unused_fns {
+        [] -> ""
+        _ -> {
+          let lines =
+            list.map(unused_fns, fn(f) {
+              "  - " <> f.mod_name <> "." <> f.fn_name
+            })
+          "\nMissing external functions — UNUSED by this project ("
+          <> int.to_string(list.length(unused_fns))
+          <> ") [pruned]:\n"
+          <> string.join(lines, "\n")
+        }
+      }
+      used_block <> unused_block
     }
   }
 
@@ -160,7 +293,7 @@ pub fn inspect_package(
     items -> "\nUnmatched entries:\n  - " <> string.join(items, "\n  - ")
   }
 
-  Ok(header <> types_section <> fns_section <> unmatched_section)
+  header <> types_section <> fns_section <> unmatched_section
 }
 
 /// Scaffold a brand-new companion shim repository for `target_pkg`
@@ -181,6 +314,18 @@ pub fn new_shim_with_style(
   out_dir: Option(String),
   style: ShimStyle,
 ) -> Result(String, String) {
+  new_shim_with_options(project_root, target_pkg, out_dir, style, False)
+}
+
+/// Like `new_shim_with_style`, optionally restricting scaffolded stubs to
+/// declarations reachable from the current project (`used_only: True`).
+pub fn new_shim_with_options(
+  project_root: String,
+  target_pkg: String,
+  out_dir: Option(String),
+  style: ShimStyle,
+  used_only: Bool,
+) -> Result(String, String) {
   use ws <- result.try(load_shim_workspace(project_root))
   use _ <- result.try(ensure_dep_present(ws, target_pkg))
   let target_ver =
@@ -199,13 +344,16 @@ pub fn new_shim_with_style(
     list.filter(ws.analysis.ir_modules, fn(m) {
       dict.get(ws.analysis.module_pkg_by_name, m.module_name) == Ok(target_pkg)
     })
-  let missing_fns = collect_missing_fns(ws, target_ir_mods)
+  let missing_fns =
+    collect_missing_fns(ws, target_ir_mods)
+    |> filter_missing_fns(ws, used_only)
   let unmapped_types =
     collect_unmapped_types(
       ws.analysis.overlays.gleam_type_patches,
       target_pkg,
       target_ir_mods,
     )
+    |> filter_unmapped_types(ws, used_only)
 
   let gleam_toml =
     "name = \""
@@ -235,13 +383,19 @@ pub fn new_shim_with_style(
         list.map(unmapped_types, fn(t) { #(t.mod_name, t.type_name) }),
         list.map(missing_fns, fn(f) { #(f.mod_name, f.fn_name, f.stub_block) }),
       )
-    GleamShim ->
-      shim_gleam_render.render_new_gleam_shim_files(
+    GleamShim -> {
+      let only_fns = case used_only {
+        False -> None
+        True -> Some(ws.reachability.reachable_fns)
+      }
+      shim_gleam_render.render_new_gleam_shim_files_filtered(
         ws.analysis,
         shim_name,
         target_pkg,
         target_ir_mods,
+        only_fns,
       )
+    }
   }
 
   let files = [
@@ -295,6 +449,16 @@ pub fn init_in_place_with_style(
   project_root: String,
   style: ShimStyle,
 ) -> Result(String, String) {
+  init_in_place_with_options(project_root, style, False)
+}
+
+/// Like `init_in_place_with_style`, optionally restricting scaffolded stubs to
+/// declarations reachable from the current project (`used_only: True`).
+pub fn init_in_place_with_options(
+  project_root: String,
+  style: ShimStyle,
+  used_only: Bool,
+) -> Result(String, String) {
   use ws <- result.try(load_shim_workspace(project_root))
   use target_pkg <- result.try(case ws.analysis.root_overlay.shim {
     Some(meta) -> Ok(meta.target)
@@ -311,7 +475,9 @@ pub fn init_in_place_with_style(
     })
   case style {
     MoonBitShim -> {
-      let missing = collect_missing_fns(ws, target_ir_mods)
+      let missing =
+        collect_missing_fns(ws, target_ir_mods)
+        |> filter_missing_fns(ws, used_only)
       case missing {
         [] ->
           Ok(
@@ -346,7 +512,9 @@ pub fn init_in_place_with_style(
     GleamShim -> {
       let mods_with_missing =
         list.filter(target_ir_mods, fn(ir_mod) {
-          list.any(ir_mod.functions, ir_util.needs_shim)
+          list.any(ir_mod.functions, fn(ir_fn) {
+            fn_needs_scaffold(ws, ir_mod.module_name, ir_fn, used_only)
+          })
         })
       case mods_with_missing {
         [] ->
@@ -363,7 +531,9 @@ pub fn init_in_place_with_style(
             })
             |> list.try_map(fn(ir_mod) {
               let missing_fns =
-                list.filter(ir_mod.functions, ir_util.needs_shim)
+                list.filter(ir_mod.functions, fn(ir_fn) {
+                  fn_needs_scaffold(ws, ir_mod.module_name, ir_fn, used_only)
+                })
               shim_gleam_render.append_gleam_fns_for_module(
                 project_root,
                 ws.analysis,
@@ -507,6 +677,17 @@ pub fn patch_module_with_style(
   mod_name: String,
   style: ShimStyle,
 ) -> Result(String, String) {
+  patch_module_with_options(project_root, mod_name, style, False)
+}
+
+/// Like `patch_module_with_style`, optionally scaffolding only reachable
+/// external functions (`used_only: True`).
+pub fn patch_module_with_options(
+  project_root: String,
+  mod_name: String,
+  style: ShimStyle,
+  used_only: Bool,
+) -> Result(String, String) {
   use ws <- result.try(load_shim_workspace(project_root))
   use ir_mod <- result.try(
     list.find(ws.analysis.ir_modules, fn(m) { m.module_name == mod_name })
@@ -516,7 +697,9 @@ pub fn patch_module_with_style(
   )
   case style {
     MoonBitShim -> {
-      let missing = collect_missing_fns(ws, [ir_mod])
+      let missing =
+        collect_missing_fns(ws, [ir_mod])
+        |> filter_missing_fns(ws, used_only)
       case missing {
         [] ->
           Ok(
@@ -536,7 +719,10 @@ pub fn patch_module_with_style(
       }
     }
     GleamShim -> {
-      let missing_fns = list.filter(ir_mod.functions, ir_util.needs_shim)
+      let missing_fns =
+        list.filter(ir_mod.functions, fn(ir_fn) {
+          fn_needs_scaffold(ws, ir_mod.module_name, ir_fn, used_only)
+        })
       case missing_fns {
         [] ->
           Ok(
@@ -551,6 +737,83 @@ pub fn patch_module_with_style(
             mod_name,
             missing_fns,
           )
+      }
+    }
+  }
+}
+
+/// Scaffold stubs for all reachable missing `@external` functions across
+/// every dependency used by the project at `project_root`.
+pub fn patch_used(
+  project_root: String,
+  style: ShimStyle,
+) -> Result(String, String) {
+  use ws <- result.try(load_shim_workspace(project_root))
+  let dep_mods =
+    list.filter(ws.analysis.ir_modules, fn(m) {
+      dict.get(ws.analysis.module_pkg_by_name, m.module_name)
+      != Ok(ws.analysis.project_name)
+    })
+  case style {
+    MoonBitShim -> {
+      let missing =
+        collect_missing_fns(ws, dep_mods)
+        |> filter_missing_fns(ws, True)
+      case missing {
+        [] -> Ok("No reachable missing external functions found (0 changes).")
+        _ -> {
+          let by_mod =
+            list.fold(missing, dict.new(), fn(acc, mf) {
+              let existing = dict.get(acc, mf.mod_name) |> result.unwrap([])
+              dict.insert(acc, mf.mod_name, list.append(existing, [mf]))
+            })
+          use results <- result.try(
+            dict.to_list(by_mod)
+            |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+            |> list.try_map(fn(entry) {
+              let #(mod_name, fns) = entry
+              let decls =
+                list.map(fns, fn(f) { #(f.fn_name, f.fn_name, f.stub_block) })
+              shim_migrate.append_decls_to_module_patch(
+                project_root,
+                mod_name,
+                decls,
+              )
+            }),
+          )
+          Ok(string.join(results, "\n"))
+        }
+      }
+    }
+    GleamShim -> {
+      let mod_fns =
+        list.filter_map(dep_mods, fn(ir_mod) {
+          let missing_fns =
+            list.filter(ir_mod.functions, fn(ir_fn) {
+              fn_needs_scaffold(ws, ir_mod.module_name, ir_fn, True)
+            })
+          case missing_fns {
+            [] -> Error(Nil)
+            _ -> Ok(#(ir_mod.module_name, missing_fns))
+          }
+        })
+        |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+      case mod_fns {
+        [] -> Ok("No reachable missing external functions found (0 changes).")
+        _ -> {
+          use results <- result.try(
+            list.try_map(mod_fns, fn(entry) {
+              let #(mod_name, missing_fns) = entry
+              shim_gleam_render.append_gleam_fns_for_module(
+                project_root,
+                ws.analysis,
+                mod_name,
+                missing_fns,
+              )
+            }),
+          )
+          Ok(string.join(results, "\n"))
+        }
       }
     }
   }
@@ -640,7 +903,15 @@ fn load_shim_workspace(project_root: String) -> Result(ShimWorkspace, String) {
   ))
   let project_bounds =
     trait_bounds.analyze_project(pa.ir_modules, Some(pa.table), pa.ffi_metadata)
-  Ok(ShimWorkspace(analysis: pa, project_bounds:))
+  let reachability =
+    reachability.analyze(
+      pa.ir_modules,
+      pa.module_pkg_by_name,
+      pa.project_name,
+      pa.overlays.module_patches,
+      pa.overlays.overrides,
+    )
+  Ok(ShimWorkspace(project_root:, analysis: pa, project_bounds:, reachability:))
 }
 
 fn resolve_target_pkg(
@@ -700,6 +971,50 @@ fn make_emit_ctx(ws: ShimWorkspace, mod_name: String) -> moonbit_decl.EmitCtx {
   )
 }
 
+fn fn_needs_scaffold(
+  ws: ShimWorkspace,
+  mod_name: String,
+  ir_fn: ir.IrFunction,
+  used_only: Bool,
+) -> Bool {
+  ir_util.needs_shim(ir_fn)
+  && {
+    !used_only
+    || set.contains(ws.reachability.reachable_fns, #(mod_name, ir_fn.name))
+  }
+}
+
+fn filter_missing_fns(
+  fns: List(MissingFn),
+  ws: ShimWorkspace,
+  used_only: Bool,
+) -> List(MissingFn) {
+  case used_only {
+    False -> fns
+    True ->
+      list.filter(fns, fn(f) {
+        set.contains(ws.reachability.reachable_fns, #(f.mod_name, f.ir_fn_name))
+      })
+  }
+}
+
+fn filter_unmapped_types(
+  tys: List(UnmappedType),
+  ws: ShimWorkspace,
+  used_only: Bool,
+) -> List(UnmappedType) {
+  case used_only {
+    False -> tys
+    True ->
+      list.filter(tys, fn(t) {
+        set.contains(ws.reachability.reachable_types, #(
+          t.mod_name,
+          t.ir_type_name,
+        ))
+      })
+  }
+}
+
 fn collect_missing_fns(
   ws: ShimWorkspace,
   ir_mods: List(IrModule),
@@ -712,7 +1027,12 @@ fn collect_missing_fns(
         False -> Error(Nil)
         True -> {
           let #(stub_block, _) = moonbit.emit_function_scaffold(ir_fn, emit_ctx)
-          Ok(MissingFn(mod_name:, fn_name: ir_fn.unmangled_name, stub_block:))
+          Ok(MissingFn(
+            mod_name:,
+            fn_name: ir_fn.unmangled_name,
+            ir_fn_name: ir_fn.name,
+            stub_block:,
+          ))
         }
       }
     })
@@ -737,6 +1057,7 @@ fn collect_unmapped_types(
           Ok(UnmappedType(
             mod_name: ir_mod.module_name,
             type_name: td.unmangled_name,
+            ir_type_name: td.name,
             type_params: td.type_params,
             publicity: td.publicity,
           ))

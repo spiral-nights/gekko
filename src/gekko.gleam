@@ -94,11 +94,18 @@ pub type CliAction {
     package: String,
     out: Option(String),
     moonbit: Bool,
+    used_only: Bool,
   )
-  ShimInitAction(root: String, moonbit: Bool)
+  ShimInitAction(root: String, moonbit: Bool, used_only: Bool)
   ShimInspectAction(root: String, package: Option(String))
   ShimPatchDeclAction(root: String, target: String, moonbit: Bool)
-  ShimPatchModuleAction(root: String, module: String, moonbit: Bool)
+  ShimPatchModuleAction(
+    root: String,
+    module: String,
+    moonbit: Bool,
+    used_only: Bool,
+  )
+  ShimPatchUsedAction(root: String, moonbit: Bool)
   ShimSyncAction(root: String)
   ShimMigrateAction(root: String)
   ShimAckAction(root: String)
@@ -228,13 +235,13 @@ pub fn main() -> Nil {
         BindOptions(only:, map_types:, typed_errors:, adapter_name: adapter),
       )
     }
-    Ok(ShimNewAction(root:, package:, out:, moonbit:)) -> {
+    Ok(ShimNewAction(root:, package:, out:, moonbit:, used_only:)) -> {
       require_tools_or_halt(["gleam"])
-      run_shim_new(root, package, out, moonbit)
+      run_shim_new(root, package, out, moonbit, used_only)
     }
-    Ok(ShimInitAction(root:, moonbit:)) -> {
+    Ok(ShimInitAction(root:, moonbit:, used_only:)) -> {
       require_tools_or_halt(["gleam"])
-      run_shim_init(root, moonbit)
+      run_shim_init(root, moonbit, used_only)
     }
     Ok(ShimInspectAction(root:, package:)) -> {
       require_tools_or_halt(["gleam"])
@@ -244,9 +251,13 @@ pub fn main() -> Nil {
       require_tools_or_halt(["gleam"])
       run_shim_patch_decl(root, target, moonbit)
     }
-    Ok(ShimPatchModuleAction(root:, module:, moonbit:)) -> {
+    Ok(ShimPatchModuleAction(root:, module:, moonbit:, used_only:)) -> {
       require_tools_or_halt(["gleam"])
-      run_shim_patch_module(root, module, moonbit)
+      run_shim_patch_module(root, module, moonbit, used_only)
+    }
+    Ok(ShimPatchUsedAction(root:, moonbit:)) -> {
+      require_tools_or_halt(["gleam"])
+      run_shim_patch_used(root, moonbit)
     }
     Ok(ShimSyncAction(root:)) -> {
       require_tools_or_halt(["gleam"])
@@ -308,7 +319,13 @@ fn run_moon_workflow(
     }
     Ok(summary) -> {
       list.each(summary.warnings, io.println_error)
-      case check_strict_missing(strict, summary.missing_externals) {
+      case
+        check_strict_missing(
+          strict,
+          summary.missing_externals,
+          summary.missing_external_chains,
+        )
+      {
         Error(err) -> {
           io.println_error("gekko error: " <> err)
           halt(1)
@@ -353,13 +370,29 @@ fn run_moon_workflow(
 fn check_strict_missing(
   strict: Bool,
   missing_externals: List(String),
+  chains: Dict(String, List(#(String, String))),
 ) -> Result(Nil, String) {
   case strict, missing_externals {
-    True, [_, ..] ->
+    True, [_, ..] -> {
+      let lines =
+        list.map(missing_externals, fn(m) {
+          case dict.get(chains, m) {
+            Ok([_, ..] as chain) ->
+              m
+              <> "\n      via: "
+              <> string.join(
+                list.map(chain, fn(s) { s.0 <> "." <> s.1 }),
+                " -> ",
+              )
+            _ -> m
+          }
+        })
       Error(
         "Missing MoonBit implementations for @external functions (--strict):\n  - "
-        <> string.join(missing_externals, "\n  - "),
+        <> string.join(lines, "\n  - ")
+        <> "\nHint: enable a companion shim in [tools.gekko.use_shims] if one exists, or run `gekko shim inspect` / `gekko shim patch --used`.",
       )
+    }
     _, _ -> Ok(Nil)
   }
 }
@@ -505,7 +538,11 @@ pub fn build_project_with_transpile_options(
     work_dir,
     workspace.TranspileOptions(include_tests: False, prune_unused:),
   ))
-  use _ <- result.try(check_strict_missing(strict, summary.missing_externals))
+  use _ <- result.try(check_strict_missing(
+    strict,
+    summary.missing_externals,
+    summary.missing_external_chains,
+  ))
 
   let build_args = case release {
     True -> ["build", "--release", "--target", target]
@@ -1240,13 +1277,15 @@ fn run_shim_new(
   package: String,
   out: Option(String),
   moonbit: Bool,
+  used_only: Bool,
 ) -> Nil {
   case
-    shim_cli.new_shim_with_style(
+    shim_cli.new_shim_with_options(
       root,
       package,
       out,
       shim_style_from_flag(moonbit),
+      used_only,
     )
   {
     Error(err) -> {
@@ -1257,8 +1296,14 @@ fn run_shim_new(
   }
 }
 
-fn run_shim_init(root: String, moonbit: Bool) -> Nil {
-  case shim_cli.init_in_place_with_style(root, shim_style_from_flag(moonbit)) {
+fn run_shim_init(root: String, moonbit: Bool, used_only: Bool) -> Nil {
+  case
+    shim_cli.init_in_place_with_options(
+      root,
+      shim_style_from_flag(moonbit),
+      used_only,
+    )
+  {
     Error(err) -> {
       io.println_error("gekko shim init error: " <> err)
       halt(1)
@@ -1289,14 +1334,30 @@ fn run_shim_patch_decl(root: String, target: String, moonbit: Bool) -> Nil {
   }
 }
 
-fn run_shim_patch_module(root: String, module: String, moonbit: Bool) -> Nil {
+fn run_shim_patch_module(
+  root: String,
+  module: String,
+  moonbit: Bool,
+  used_only: Bool,
+) -> Nil {
   case
-    shim_cli.patch_module_with_style(
+    shim_cli.patch_module_with_options(
       root,
       module,
       shim_style_from_flag(moonbit),
+      used_only,
     )
   {
+    Error(err) -> {
+      io.println_error("gekko shim patch error: " <> err)
+      halt(1)
+    }
+    Ok(msg) -> io.println(msg)
+  }
+}
+
+fn run_shim_patch_used(root: String, moonbit: Bool) -> Nil {
+  case shim_cli.patch_used(root, shim_style_from_flag(moonbit)) {
     Error(err) -> {
       io.println_error("gekko shim patch error: " <> err)
       halt(1)
@@ -1484,25 +1545,23 @@ pub fn parse_args(args: List(String)) -> Result(CliAction, String) {
         }
         ["moonbit", ..] -> Error("Expected `gekko moonbit bind <pkg> [flags]`")
         ["shim", "new", ..rest] -> {
-          use #(root, pkg_opt, out, moonbit) <- result.try(parse_shim_new_flags(
-            rest,
-            ".",
-            None,
-            None,
-            False,
-          ))
+          use #(root, pkg_opt, out, moonbit, used_only) <- result.try(
+            parse_shim_new_flags(rest, ".", None, None, False, False),
+          )
           case pkg_opt {
-            Some(pkg) -> Ok(ShimNewAction(root:, package: pkg, out:, moonbit:))
+            Some(pkg) ->
+              Ok(ShimNewAction(root:, package: pkg, out:, moonbit:, used_only:))
             None -> Error("Expected `<pkg>` after `gekko shim new`")
           }
         }
         ["shim", "init", ..rest] -> {
-          use #(root, moonbit) <- result.try(parse_shim_init_flags(
+          use #(root, moonbit, used_only) <- result.try(parse_shim_init_flags(
             rest,
             ".",
             False,
+            False,
           ))
-          Ok(ShimInitAction(root:, moonbit:))
+          Ok(ShimInitAction(root:, moonbit:, used_only:))
         }
         ["shim", "inspect", ..rest] -> {
           use #(root, pkg_opt) <- result.try(parse_shim_inspect_flags(
@@ -1513,7 +1572,7 @@ pub fn parse_args(args: List(String)) -> Result(CliAction, String) {
           Ok(ShimInspectAction(root:, package: pkg_opt))
         }
         ["shim", "patch", ..rest] ->
-          parse_shim_patch_flags(rest, ".", None, None, False)
+          parse_shim_patch_flags(rest, ".", None, None, False, False)
         ["shim", "sync", ..rest] -> {
           use root <- result.try(parse_shim_root_only_flags(rest, ".", "sync"))
           Ok(ShimSyncAction(root:))
@@ -1767,18 +1826,23 @@ fn parse_shim_new_flags(
   pkg: Option(String),
   out: Option(String),
   moonbit: Bool,
-) -> Result(#(String, Option(String), Option(String), Bool), String) {
+  used_only: Bool,
+) -> Result(#(String, Option(String), Option(String), Bool, Bool), String) {
   case args {
-    [] -> Ok(#(root, pkg, out, moonbit))
+    [] -> Ok(#(root, pkg, out, moonbit, used_only))
     ["--root", val, ..rest] ->
-      parse_shim_new_flags(rest, val, pkg, out, moonbit)
+      parse_shim_new_flags(rest, val, pkg, out, moonbit, used_only)
     ["--out", val, ..rest] | ["--output", val, ..rest] | ["-o", val, ..rest] ->
-      parse_shim_new_flags(rest, root, pkg, Some(val), moonbit)
-    ["--moonbit", ..rest] -> parse_shim_new_flags(rest, root, pkg, out, True)
+      parse_shim_new_flags(rest, root, pkg, Some(val), moonbit, used_only)
+    ["--moonbit", ..rest] ->
+      parse_shim_new_flags(rest, root, pkg, out, True, used_only)
+    ["--used", ..rest] ->
+      parse_shim_new_flags(rest, root, pkg, out, moonbit, True)
     [val, ..rest] ->
       case string.starts_with(val, "-"), pkg {
         True, _ -> Error("Unknown or incomplete flag: " <> val)
-        False, None -> parse_shim_new_flags(rest, root, Some(val), out, moonbit)
+        False, None ->
+          parse_shim_new_flags(rest, root, Some(val), out, moonbit, used_only)
         False, Some(_) -> Error("Unexpected argument: " <> val)
       }
   }
@@ -1788,11 +1852,14 @@ fn parse_shim_init_flags(
   args: List(String),
   root: String,
   moonbit: Bool,
-) -> Result(#(String, Bool), String) {
+  used_only: Bool,
+) -> Result(#(String, Bool, Bool), String) {
   case args {
-    [] -> Ok(#(root, moonbit))
-    ["--root", val, ..rest] -> parse_shim_init_flags(rest, val, moonbit)
-    ["--moonbit", ..rest] -> parse_shim_init_flags(rest, root, True)
+    [] -> Ok(#(root, moonbit, used_only))
+    ["--root", val, ..rest] ->
+      parse_shim_init_flags(rest, val, moonbit, used_only)
+    ["--moonbit", ..rest] -> parse_shim_init_flags(rest, root, True, used_only)
+    ["--used", ..rest] -> parse_shim_init_flags(rest, root, moonbit, True)
     [val, ..] ->
       case string.starts_with(val, "-") {
         True -> Error("Unknown or incomplete flag: " <> val)
@@ -1831,32 +1898,49 @@ fn parse_shim_patch_flags(
   target: Option(String),
   module: Option(String),
   moonbit: Bool,
+  used_only: Bool,
 ) -> Result(CliAction, String) {
   case args {
     [] ->
-      case target, module {
-        Some(t), None -> Ok(ShimPatchDeclAction(root:, target: t, moonbit:))
-        None, Some(m) -> Ok(ShimPatchModuleAction(root:, module: m, moonbit:))
-        Some(_), Some(_) ->
+      case target, module, used_only {
+        Some(_), _, True ->
+          Error(
+            "Cannot combine `--used` with a specific `<module>.<decl>` target",
+          )
+        Some(t), None, False ->
+          Ok(ShimPatchDeclAction(root:, target: t, moonbit:))
+        None, Some(m), _ ->
+          Ok(ShimPatchModuleAction(root:, module: m, moonbit:, used_only:))
+        None, None, True -> Ok(ShimPatchUsedAction(root:, moonbit:))
+        Some(_), Some(_), False ->
           Error(
             "Specify either `<module>.<decl>` or `--module <module>`, not both",
           )
-        None, None ->
+        None, None, False ->
           Error(
-            "Expected `<module>.<decl>` or `--module <module>` after `gekko shim patch`",
+            "Expected `<module>.<decl>`, `--module <module>`, or `--used` after `gekko shim patch`",
           )
       }
     ["--root", val, ..rest] ->
-      parse_shim_patch_flags(rest, val, target, module, moonbit)
+      parse_shim_patch_flags(rest, val, target, module, moonbit, used_only)
     ["--module", val, ..rest] ->
-      parse_shim_patch_flags(rest, root, target, Some(val), moonbit)
+      parse_shim_patch_flags(rest, root, target, Some(val), moonbit, used_only)
     ["--moonbit", ..rest] ->
-      parse_shim_patch_flags(rest, root, target, module, True)
+      parse_shim_patch_flags(rest, root, target, module, True, used_only)
+    ["--used", ..rest] ->
+      parse_shim_patch_flags(rest, root, target, module, moonbit, True)
     [val, ..rest] ->
       case string.starts_with(val, "-"), target {
         True, _ -> Error("Unknown or incomplete flag: " <> val)
         False, None ->
-          parse_shim_patch_flags(rest, root, Some(val), module, moonbit)
+          parse_shim_patch_flags(
+            rest,
+            root,
+            Some(val),
+            module,
+            moonbit,
+            used_only,
+          )
         False, Some(_) -> Error("Unexpected argument: " <> val)
       }
   }

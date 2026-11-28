@@ -41,6 +41,7 @@ pub type TranspileSummary {
     local_moonbit_packages: List(String),
     module_pkg_dirs: Dict(String, String),
     missing_externals: List(String),
+    missing_external_chains: Dict(String, List(#(String, String))),
     warnings: List(String),
     pruned_modules: Int,
     pruned_functions: Int,
@@ -309,8 +310,13 @@ pub fn transpile_project_with_options(
   let all_local_pkgs =
     set.union(local_pkg_set, set.from_list(["gprelude", ..module_pkg_dirs]))
 
-  let missing_externals =
-    collect_missing_externals(ir_modules, module_pkg_by_name, project_name)
+  let #(missing_externals, missing_external_chains) =
+    collect_missing_externals(
+      ir_modules,
+      module_pkg_by_name,
+      project_name,
+      reach_report,
+    )
   let abs_root_slash = paths.absolute(project_root) <> "/"
 
   use #(rev_emitted, rev_origins, rev_mirror) <- result.try(
@@ -440,6 +446,7 @@ pub fn transpile_project_with_options(
     local_moonbit_packages:,
     module_pkg_dirs: emitted_pkg_dirs_map,
     missing_externals:,
+    missing_external_chains:,
     warnings: version_warnings,
     pruned_modules:,
     pruned_functions:,
@@ -1265,23 +1272,38 @@ fn collect_missing_externals(
   ir_modules: List(lower_ir.IrModule),
   module_pkg_by_name: Dict(String, String),
   project_name: String,
-) -> List(String) {
-  list.flat_map(ir_modules, fn(ir_mod) {
-    let mod_name = ir_mod.module_name
-    let mod_pkg =
-      dict.get(module_pkg_by_name, mod_name) |> result.unwrap(project_name)
-    list.filter_map(ir_mod.functions, fn(f) {
-      case ir_util.needs_shim(f) {
-        False -> Error(Nil)
-        True ->
-          case mod_pkg == project_name {
-            True -> Ok(mod_name <> "." <> f.unmangled_name)
-            False -> Ok(mod_pkg <> ":" <> mod_name <> "." <> f.unmangled_name)
+  reach_report: reachability.ReachabilityReport,
+) -> #(List(String), Dict(String, List(#(String, String)))) {
+  let pairs =
+    list.flat_map(ir_modules, fn(ir_mod) {
+      let mod_name = ir_mod.module_name
+      let mod_pkg =
+        dict.get(module_pkg_by_name, mod_name) |> result.unwrap(project_name)
+      list.filter_map(ir_mod.functions, fn(f) {
+        case ir_util.needs_shim(f) {
+          False -> Error(Nil)
+          True -> {
+            let key = case mod_pkg == project_name {
+              True -> mod_name <> "." <> f.unmangled_name
+              False -> mod_pkg <> ":" <> mod_name <> "." <> f.unmangled_name
+            }
+            let chain = reachability.call_chain(reach_report, mod_name, f.name)
+            Ok(#(key, chain))
           }
+        }
+      })
+    })
+  let names =
+    list.map(pairs, fn(p) { p.0 })
+    |> list.sort(string.compare)
+  let chains =
+    list.fold(pairs, dict.new(), fn(acc, p) {
+      case p.1 {
+        [] -> acc
+        c -> dict.insert(acc, p.0, c)
       }
     })
-  })
-  |> list.sort(string.compare)
+  #(names, chains)
 }
 
 fn build_patch_fn_loc_map(

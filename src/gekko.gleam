@@ -35,6 +35,7 @@ pub type CliAction {
     out: Option(String),
     target: Option(String),
     strict: Bool,
+    no_prune: Bool,
   )
   BuildAction(
     root: String,
@@ -43,18 +44,21 @@ pub type CliAction {
     target: String,
     release: Bool,
     strict: Bool,
+    no_prune: Bool,
   )
   TestAction(
     root: String,
     out: Option(String),
     target: Option(String),
     strict: Bool,
+    no_prune: Bool,
   )
   RunAction(
     root: String,
     out: Option(String),
     target: Option(String),
     program_args: List(String),
+    no_prune: Bool,
   )
   NewAction(name: String, with_wit: Bool)
   InitAction(root: String, with_wit: Bool)
@@ -137,19 +141,47 @@ pub fn main() -> Nil {
     }
     Ok(HelpAction(topic:)) -> io.println(help_text(topic))
     Ok(VersionAction) -> io.println("gekko " <> version)
-    Ok(CheckAction(root:, out:, target:, strict:)) -> {
+    Ok(CheckAction(root:, out:, target:, strict:, no_prune:)) -> {
       require_tools_or_halt(["gleam", "moon"])
-      run_moon_workflow(root, out, "check", False, target, True, strict, [])
+      run_moon_workflow(
+        root,
+        out,
+        "check",
+        False,
+        target,
+        True,
+        strict,
+        no_prune,
+        [],
+      )
     }
-    Ok(BuildAction(root:, out:, work_dir:, target:, release:, strict:)) -> {
+    Ok(BuildAction(
+      root:,
+      out:,
+      work_dir:,
+      target:,
+      release:,
+      strict:,
+      no_prune:,
+    )) -> {
       require_tools_or_halt(["gleam", "moon"])
-      run_build(root, out, work_dir, target, release, strict)
+      run_build(root, out, work_dir, target, release, strict, no_prune)
     }
-    Ok(TestAction(root:, out:, target:, strict:)) -> {
+    Ok(TestAction(root:, out:, target:, strict:, no_prune:)) -> {
       require_tools_or_halt(["gleam", "moon"])
-      run_moon_workflow(root, out, "test", False, target, True, strict, [])
+      run_moon_workflow(
+        root,
+        out,
+        "test",
+        False,
+        target,
+        True,
+        strict,
+        no_prune,
+        [],
+      )
     }
-    Ok(RunAction(root:, out:, target:, program_args:)) -> {
+    Ok(RunAction(root:, out:, target:, program_args:, no_prune:)) -> {
       require_tools_or_halt(["gleam", "moon"])
       run_moon_workflow(
         root,
@@ -159,6 +191,7 @@ pub fn main() -> Nil {
         target,
         False,
         False,
+        no_prune,
         program_args,
       )
     }
@@ -258,10 +291,17 @@ fn run_moon_workflow(
   target: Option(String),
   include_tests: Bool,
   strict: Bool,
+  no_prune: Bool,
   program_args: List(String),
 ) -> Nil {
   let out_dir = option.unwrap(out, filepath.join(root, "build/moonbit"))
-  case workspace.transpile_project_with_tests(root, out_dir, include_tests) {
+  case
+    workspace.transpile_project_with_options(
+      root,
+      out_dir,
+      workspace.TranspileOptions(include_tests:, prune_unused: !no_prune),
+    )
+  {
     Error(err) -> {
       io.println_error("gekko error: " <> err)
       halt(1)
@@ -331,9 +371,10 @@ fn run_build(
   target: String,
   release: Bool,
   strict: Bool,
+  no_prune: Bool,
 ) -> Nil {
   case
-    build_project_with_strict_options(
+    build_project_with_transpile_options(
       root,
       out,
       work_dir,
@@ -341,6 +382,7 @@ fn run_build(
       ".",
       release,
       strict,
+      !no_prune,
     )
   {
     Error(err) -> {
@@ -433,12 +475,35 @@ pub fn build_project_with_strict_options(
   release: Bool,
   strict: Bool,
 ) -> Result(BuildOutput, String) {
+  build_project_with_transpile_options(
+    root,
+    out,
+    work_dir_opt,
+    target,
+    output_base_dir,
+    release,
+    strict,
+    True,
+  )
+}
+
+/// Like `build_project_with_strict_options`, configuring reachability pruning.
+pub fn build_project_with_transpile_options(
+  root: String,
+  out: Option(String),
+  work_dir_opt: Option(String),
+  target: String,
+  output_base_dir: String,
+  release: Bool,
+  strict: Bool,
+  prune_unused: Bool,
+) -> Result(BuildOutput, String) {
   let work_dir =
     option.unwrap(work_dir_opt, filepath.join(root, "build/moonbit"))
-  use summary <- result.try(workspace.transpile_project_with_tests(
+  use summary <- result.try(workspace.transpile_project_with_options(
     root,
     work_dir,
-    False,
+    workspace.TranspileOptions(include_tests: False, prune_unused:),
   ))
   use _ <- result.try(check_strict_missing(strict, summary.missing_externals))
 
@@ -1301,20 +1366,25 @@ pub fn parse_args(args: List(String)) -> Result(CliAction, String) {
         ["clean", ..rest] -> parse_clean_args(rest, ".")
         ["check", ..rest] -> {
           let strict = list.contains(rest, "--strict")
-          let rest = list.filter(rest, fn(a) { a != "--strict" })
+          let no_prune = list.contains(rest, "--no-prune")
+          let rest =
+            list.filter(rest, fn(a) { a != "--strict" && a != "--no-prune" })
           use #(root, out, target) <- result.try(parse_flags(
             rest,
             ".",
             None,
             None,
           ))
-          Ok(CheckAction(root:, out:, target:, strict:))
+          Ok(CheckAction(root:, out:, target:, strict:, no_prune:))
         }
         ["build", ..rest] -> {
           let release = list.contains(rest, "--release")
           let strict = list.contains(rest, "--strict")
+          let no_prune = list.contains(rest, "--no-prune")
           let rest =
-            list.filter(rest, fn(a) { a != "--release" && a != "--strict" })
+            list.filter(rest, fn(a) {
+              a != "--release" && a != "--strict" && a != "--no-prune"
+            })
           use #(root, out, work_dir, target) <- result.try(parse_build_flags(
             rest,
             ".",
@@ -1329,27 +1399,32 @@ pub fn parse_args(args: List(String)) -> Result(CliAction, String) {
             target: option.unwrap(target, "wasm"),
             release:,
             strict:,
+            no_prune:,
           ))
         }
         ["test", ..rest] -> {
           let strict = list.contains(rest, "--strict")
-          let rest = list.filter(rest, fn(a) { a != "--strict" })
+          let no_prune = list.contains(rest, "--no-prune")
+          let rest =
+            list.filter(rest, fn(a) { a != "--strict" && a != "--no-prune" })
           use #(root, out, target) <- result.try(parse_flags(
             rest,
             ".",
             None,
             None,
           ))
-          Ok(TestAction(root:, out:, target:, strict:))
+          Ok(TestAction(root:, out:, target:, strict:, no_prune:))
         }
         ["run", ..rest] -> {
+          let no_prune = list.contains(rest, "--no-prune")
+          let rest = list.filter(rest, fn(a) { a != "--no-prune" })
           use #(root, out, target) <- result.try(parse_flags(
             rest,
             ".",
             None,
             None,
           ))
-          Ok(RunAction(root:, out:, target:, program_args:))
+          Ok(RunAction(root:, out:, target:, program_args:, no_prune:))
         }
         ["wit", "gen", ..rest] -> {
           use f <- result.try(parse_wit_flags(rest, default_wit_flags()))

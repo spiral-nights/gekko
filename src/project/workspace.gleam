@@ -7,7 +7,7 @@ import glance
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/order
 import gleam/result
 import gleam/set.{type Set}
@@ -17,6 +17,7 @@ import lower/gleam_patch
 import lower/ir as lower_ir
 import lower/ir_util
 import lower/mangle
+import lower/reachability
 import lower/validate
 import project/analysis
 import project/diagnostics
@@ -41,6 +42,8 @@ pub type TranspileSummary {
     module_pkg_dirs: Dict(String, String),
     missing_externals: List(String),
     warnings: List(String),
+    pruned_modules: Int,
+    pruned_functions: Int,
   )
 }
 
@@ -246,6 +249,33 @@ pub fn transpile_project_with_options(
     ),
   )
 
+  let reach_report =
+    reachability.analyze(
+      ir_modules,
+      module_pkg_by_name,
+      project_name,
+      overlays.module_patches,
+      overlays.overrides,
+    )
+  let ir_modules = case effective_prune {
+    True ->
+      reachability.prune_modules(
+        ir_modules,
+        module_pkg_by_name,
+        project_name,
+        reach_report,
+      )
+    False -> ir_modules
+  }
+  let pruned_modules = case effective_prune {
+    True -> pa.pruned_module_count + reach_report.pruned_module_count
+    False -> 0
+  }
+  let pruned_functions = case effective_prune {
+    True -> reach_report.pruned_fn_count
+    False -> 0
+  }
+
   let project_bounds =
     trait_bounds.analyze_project(ir_modules, Some(table), ffi_metadata)
 
@@ -268,6 +298,7 @@ pub fn transpile_project_with_options(
     module_meta_by_name,
     project_name,
     overlays.target_branches,
+    Some(reach_report),
   ))
 
   let missing_externals =
@@ -402,6 +433,8 @@ pub fn transpile_project_with_options(
     module_pkg_dirs: resolved_pkg_dirs,
     missing_externals:,
     warnings: version_warnings,
+    pruned_modules:,
+    pruned_functions:,
   ))
 }
 
@@ -979,6 +1012,7 @@ fn validate_reachable_dependency_externals(
   module_meta_by_name: Dict(String, #(String, glance.Module, String)),
   project_name: String,
   target_branches: Dict(String, TargetBranch),
+  reach_report: Option(reachability.ReachabilityReport),
 ) -> Result(Nil, String) {
   let rev_errors =
     list.fold(ir_modules, [], fn(acc, ir_mod) {
@@ -1051,6 +1085,26 @@ fn validate_reachable_dependency_externals(
                                 cleaned_src,
                                 ast_fn.definition.location.start,
                               )
+                            let chain_str = case reach_report {
+                              None -> None
+                              Some(rep) ->
+                                case
+                                  reachability.call_chain(
+                                    rep,
+                                    mod_name,
+                                    ir_fn.name,
+                                  )
+                                {
+                                  [] -> None
+                                  chain ->
+                                    Some(
+                                      list.map(chain, fn(step) {
+                                        step.0 <> "." <> step.1
+                                      })
+                                      |> string.join(" -> "),
+                                    )
+                                }
+                            }
                             let msg =
                               loader.format_unmapped_external_error(
                                 pkg_name,
@@ -1058,7 +1112,7 @@ fn validate_reachable_dependency_externals(
                                 fn_name,
                                 line,
                                 col,
-                                None,
+                                chain_str,
                               )
                             [msg, ..err_acc]
                           }

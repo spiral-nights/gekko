@@ -631,6 +631,7 @@ pub fn cli_parse_args_help_and_version_test() {
       target: "native",
       release: False,
       strict: False,
+      no_prune: False,
     ))
   assert gekko.parse_args(["build", "--release"])
     == Ok(gekko.BuildAction(
@@ -640,6 +641,7 @@ pub fn cli_parse_args_help_and_version_test() {
       target: "wasm",
       release: True,
       strict: False,
+      no_prune: False,
     ))
   assert gekko.parse_args(["build"])
     == Ok(gekko.BuildAction(
@@ -649,6 +651,17 @@ pub fn cli_parse_args_help_and_version_test() {
       target: "wasm",
       release: False,
       strict: False,
+      no_prune: False,
+    ))
+  assert gekko.parse_args(["build", "--no-prune"])
+    == Ok(gekko.BuildAction(
+      root: ".",
+      out: None,
+      work_dir: None,
+      target: "wasm",
+      release: False,
+      strict: False,
+      no_prune: True,
     ))
   assert gekko.parse_args(["build", "--out", "myfile.exe", "--target", "native"])
     == Ok(gekko.BuildAction(
@@ -658,6 +671,7 @@ pub fn cli_parse_args_help_and_version_test() {
       target: "native",
       release: False,
       strict: False,
+      no_prune: False,
     ))
   assert gekko.parse_args(["build", "-o", "out.wasm"])
     == Ok(gekko.BuildAction(
@@ -667,6 +681,7 @@ pub fn cli_parse_args_help_and_version_test() {
       target: "wasm",
       release: False,
       strict: False,
+      no_prune: False,
     ))
   assert gekko.parse_args([
       "build",
@@ -682,40 +697,74 @@ pub fn cli_parse_args_help_and_version_test() {
       target: "native",
       release: False,
       strict: False,
+      no_prune: False,
     ))
 
   // All subcommands default --root to "."
   assert gekko.parse_args(["check"])
-    == Ok(gekko.CheckAction(root: ".", out: None, target: None, strict: False))
-  assert gekko.parse_args(["check", "--strict"])
-    == Ok(gekko.CheckAction(root: ".", out: None, target: None, strict: True))
+    == Ok(gekko.CheckAction(
+      root: ".",
+      out: None,
+      target: None,
+      strict: False,
+      no_prune: False,
+    ))
+  assert gekko.parse_args(["check", "--strict", "--no-prune"])
+    == Ok(gekko.CheckAction(
+      root: ".",
+      out: None,
+      target: None,
+      strict: True,
+      no_prune: True,
+    ))
   assert gekko.parse_args(["check", "--work-dir", "mbt_out"])
     == Ok(gekko.CheckAction(
       root: ".",
       out: Some("mbt_out"),
       target: None,
       strict: False,
+      no_prune: False,
     ))
   assert gekko.parse_args(["test"])
-    == Ok(gekko.TestAction(root: ".", out: None, target: None, strict: False))
+    == Ok(gekko.TestAction(
+      root: ".",
+      out: None,
+      target: None,
+      strict: False,
+      no_prune: False,
+    ))
+  assert gekko.parse_args(["test", "--no-prune"])
+    == Ok(gekko.TestAction(
+      root: ".",
+      out: None,
+      target: None,
+      strict: False,
+      no_prune: True,
+    ))
   assert gekko.parse_args(["run"])
-    == Ok(gekko.RunAction(root: ".", out: None, target: None, program_args: []))
+    == Ok(gekko.RunAction(
+      root: ".",
+      out: None,
+      target: None,
+      program_args: [],
+      no_prune: False,
+    ))
   assert gekko.parse_args([
       "run",
+      "--no-prune",
       "--target",
       "native",
       "--",
       "--flag",
       "val",
     ])
-    == Ok(
-      gekko.RunAction(
-        root: ".",
-        out: None,
-        target: Some("native"),
-        program_args: ["--flag", "val"],
-      ),
-    )
+    == Ok(gekko.RunAction(
+      root: ".",
+      out: None,
+      target: Some("native"),
+      program_args: ["--flag", "val"],
+      no_prune: True,
+    ))
   assert gekko.parse_args(["new", "my_app"])
     == Ok(gekko.NewAction(name: "my_app", with_wit: False))
   assert gekko.parse_args(["new", "my_app", "--wit"])
@@ -961,11 +1010,13 @@ pub fn cli_subcommand_help_test() {
 
   // `--` still forwards `--help` to the user program in `gekko run`
   assert gekko.parse_args(["run", "--", "--help"])
-    == Ok(
-      gekko.RunAction(root: ".", out: None, target: None, program_args: [
-        "--help",
-      ]),
-    )
+    == Ok(gekko.RunAction(
+      root: ".",
+      out: None,
+      target: None,
+      program_args: ["--help"],
+      no_prune: False,
+    ))
 
   // Unknown help topics return errors
   let assert Error(_) = gekko.parse_args(["bogus", "--help"])
@@ -1189,6 +1240,90 @@ pub fn scaffold_init_and_clean_e2e_test() {
   assert list.contains(removed, stage_dir)
   assert simplifile.is_directory(mbt_dir) == Ok(False)
   assert simplifile.is_directory(stage_dir) == Ok(False)
+
+  let _ = simplifile.delete(file_or_dir_at: root)
+  Nil
+}
+
+pub fn function_level_reachability_pruning_e2e_test() {
+  let root = "build/test_fixtures/fn_prune_e2e"
+  let out_dir = filepath.join(root, "build/moonbit")
+  let dep_dir = filepath.join(root, "deps/mix_lib")
+  let _ = simplifile.delete(file_or_dir_at: root)
+  assert simplifile.create_directory_all(filepath.join(root, "src")) == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(root, "test")) == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(dep_dir, "src"))
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(dep_dir, "gleam.toml"),
+      contents: "name = \"mix_lib\"\nversion = \"0.1.0\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(dep_dir, "src/mix_lib.gleam"),
+      contents: "pub type UsedBox { UsedBox(val: Int) }\npub type DeadType { DeadType(Int) }\n\npub const used_const = 100\npub const dead_const = 999\n\nfn used_helper(x: Int) -> Int { x + used_const }\npub fn ok_fn(x: Int) -> UsedBox { UsedBox(val: used_helper(x)) }\n\n@external(erlang, \"mix\", \"unused_ext\")\npub fn unused_ext() -> Int\n\npub fn wrapper_to_unused() -> Int { unused_ext() }\npub fn dead_helper() -> DeadType { DeadType(dead_const) }\n",
+    )
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(root, "gleam.toml"),
+      contents: "name = \"fn_prune_e2e\"\nversion = \"0.1.0\"\n[dependencies]\nmix_lib = { path = \"deps/mix_lib\" }\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(root, "src/fn_prune_e2e.gleam"),
+      contents: "import mix_lib\npub fn run(x: Int) -> Int { mix_lib.ok_fn(x).val }\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(root, "test/fn_prune_suite.gleam"),
+      contents: "import fn_prune_e2e\npub fn run_test() {\n  assert fn_prune_e2e.run(7) == 107\n}\n",
+    )
+    == Ok(Nil)
+
+  let assert Ok(summary) = workspace.transpile_project(root, out_dir)
+  assert summary.pruned_functions >= 3
+  let assert Ok(mix_mbt) =
+    simplifile.read(filepath.join(out_dir, "mix_lib/mix_lib.mbt"))
+  assert string.contains(mix_mbt, "pub fn ok_fn")
+  assert !string.contains(mix_mbt, "unused_ext")
+  assert !string.contains(mix_mbt, "dead_helper")
+  assert !string.contains(mix_mbt, "DeadType")
+  assert !string.contains(mix_mbt, "dead_const")
+
+  let chk =
+    cmd.run(
+      command: "moon",
+      args: ["check", "--deny-warn", "--target", "wasm"],
+      cwd: out_dir,
+    )
+  assert chk.exit_code == 0
+  let tst =
+    cmd.run(command: "moon", args: ["test", "--target", "wasm"], cwd: out_dir)
+  assert tst.exit_code == 0
+
+  // --no-prune disables pruning and reports unused_ext
+  let assert Error(unpruned_err) =
+    workspace.transpile_project_with_options(
+      root,
+      out_dir,
+      workspace.TranspileOptions(include_tests: True, prune_unused: False),
+    )
+  assert string.contains(unpruned_err, "mix_lib:mix_lib.unused_ext")
+
+  // Reaching unused_ext through a wrapper reports the shortest call chain
+  assert simplifile.write(
+      to: filepath.join(root, "src/fn_prune_e2e.gleam"),
+      contents: "import mix_lib\npub fn run(x: Int) -> Int { mix_lib.ok_fn(x).val }\npub fn entry() -> Int { mix_lib.wrapper_to_unused() }\n",
+    )
+    == Ok(Nil)
+  let assert Error(chain_err) = workspace.transpile_project(root, out_dir)
+  assert string.contains(chain_err, "mix_lib:mix_lib.unused_ext")
+  assert string.contains(
+    chain_err,
+    "via: fn_prune_e2e.entry -> mix_lib.wrapper_to_unused -> mix_lib.unused_ext",
+  )
 
   let _ = simplifile.delete(file_or_dir_at: root)
   Nil

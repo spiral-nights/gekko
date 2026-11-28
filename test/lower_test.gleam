@@ -12,6 +12,7 @@ import lower/ir
 import lower/ir_util
 import lower/mangle
 import lower/pattern
+import lower/reachability
 import lower/tco
 import lower/validate
 import project/cmd
@@ -1248,4 +1249,79 @@ pub fn ir_util_traversal_combinators_test() {
       fn(acc, _) { acc + 1 },
     )
   assert direct == 2
+}
+
+pub fn reachability_analyze_prune_and_call_chain_test() {
+  let dep_src =
+    "pub type LiveRec { LiveRec(count: Int) }\n"
+    <> "pub type DeadRec { DeadRec(flag: Bool) }\n"
+    <> "pub const live_k = 5\n"
+    <> "pub const dead_k = 9\n"
+    <> "fn leaf(x: Int) -> Int { x + live_k }\n"
+    <> "pub fn step(x: Int) -> LiveRec { LiveRec(count: leaf(x)) }\n"
+    <> "pub fn apply_cb(x: Int, f: fn(Int) -> Int) -> Int { f(x) }\n"
+    <> "pub fn cb_target(x: Int) -> Int { x * 2 }\n"
+    <> "pub fn dead_fn() -> DeadRec { DeadRec(flag: dead_k == 9) }\n"
+  let dead_mod_src = "pub fn never_called() -> Int { 1 }\n"
+  let app_src =
+    "import dep\n"
+    <> "pub fn main_entry(x: Int) -> Int {\n"
+    <> "  let r = dep.step(x)\n"
+    <> "  dep.apply_cb(r.count, dep.cb_target)\n"
+    <> "}\n"
+
+  let assert Ok(#(dep_ast, dep_pre)) = prepass.parse_module("dep", dep_src)
+  let assert Ok(#(dead_ast, dead_pre)) =
+    prepass.parse_module("dead_mod", dead_mod_src)
+  let assert Ok(#(app_ast, app_pre)) = prepass.parse_module("app", app_src)
+  let table =
+    symbol_table.index_project(
+      "app_pkg",
+      [
+        #("dep", dep_ast, dep_pre),
+        #("dead_mod", dead_ast, dead_pre),
+        #("app", app_ast, app_pre),
+      ],
+      None,
+      dict.new(),
+    )
+
+  let ir_mods = [
+    desugar.desugar_module(dep_ast, table, "dep"),
+    desugar.desugar_module(dead_ast, table, "dead_mod"),
+    desugar.desugar_module(app_ast, table, "app"),
+  ]
+  let pkg_by_mod =
+    dict.from_list([
+      #("dep", "dep_pkg"),
+      #("dead_mod", "dep_pkg"),
+      #("app", "app_pkg"),
+    ])
+
+  let rep =
+    reachability.analyze(ir_mods, pkg_by_mod, "app_pkg", dict.new(), dict.new())
+  assert set.contains(rep.reachable_fns, #("dep", "step"))
+  assert set.contains(rep.reachable_fns, #("dep", "leaf"))
+  assert set.contains(rep.reachable_fns, #("dep", "apply_cb"))
+  assert set.contains(rep.reachable_fns, #("dep", "cb_target"))
+  assert !set.contains(rep.reachable_fns, #("dep", "dead_fn"))
+  assert !set.contains(rep.reachable_fns, #("dead_mod", "never_called"))
+  assert set.contains(rep.reachable_consts, #("dep", "live_k"))
+  assert !set.contains(rep.reachable_consts, #("dep", "dead_k"))
+  assert set.contains(rep.reachable_types, #("dep", "LiveRec"))
+  assert !set.contains(rep.reachable_types, #("dep", "DeadRec"))
+
+  assert reachability.call_chain(rep, "dep", "leaf")
+    == [#("app", "main_entry"), #("dep", "step"), #("dep", "leaf")]
+  assert reachability.call_chain(rep, "dep", "cb_target")
+    == [#("app", "main_entry"), #("dep", "cb_target")]
+  assert reachability.call_chain(rep, "dep", "dead_fn") == []
+
+  let pruned = reachability.prune_modules(ir_mods, pkg_by_mod, "app_pkg", rep)
+  assert list.map(pruned, fn(m) { m.module_name }) == ["dep", "app"]
+  let assert Ok(pruned_dep) =
+    list.find(pruned, fn(m) { m.module_name == "dep" })
+  assert list.map(pruned_dep.types, fn(td) { td.name }) == ["LiveRec"]
+  assert list.map(pruned_dep.constants, fn(c) { c.name }) == ["live_k"]
+  assert !list.any(pruned_dep.functions, fn(f) { f.name == "dead_fn" })
 }

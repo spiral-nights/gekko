@@ -2361,3 +2361,68 @@ pub fn reachability_aware_shim_inspect_and_used_scaffolding_test() {
   let _ = simplifile.delete(file_or_dir_at: base)
   Nil
 }
+
+pub fn pruned_module_gleam_patch_type_skipped_test() {
+  let base = "build/test_fixtures/pruned_patch_type"
+  let up_dir = filepath.join(base, "deps/up_pkg")
+  let shim_dir = filepath.join(base, "deps/gekko_up_pkg")
+  let app_dir = filepath.join(base, "app")
+  let out_dir = filepath.join(app_dir, "build/moonbit")
+  let _ = simplifile.delete(file_or_dir_at: base)
+
+  assert simplifile.create_directory_all(filepath.join(up_dir, "src/up"))
+    == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(shim_dir, "src"))
+    == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(app_dir, "src"))
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(up_dir, "gleam.toml"),
+      contents: "name = \"up_pkg\"\nversion = \"0.1.0\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(up_dir, "src/up/used.gleam"),
+      contents: "pub fn greet() -> String { \"ok\" }\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(up_dir, "src/up/unused.gleam"),
+      contents: "pub type Handle\n\n@external(erlang, \"u\", \"make\")\npub fn make() -> Handle\n",
+    )
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(shim_dir, "gleam.toml"),
+      contents: "name = \"gekko_up_pkg\"\nversion = \"0.1.0\"\n[dependencies]\nup_pkg = { path = \"../up_pkg\" }\n[tools.gekko.shim_for]\npackage = \"up_pkg\"\nversion = \">= 0.1.0\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(shim_dir, "src/gekko_up_pkg.gleam"),
+      contents: "/// @patch_type(\"up/unused.Handle\")\npub type Handle {\n  Handle(Int)\n}\n\n/// @patch(\"up/unused.make\")\npub fn make() -> Handle {\n  Handle(1)\n}\n",
+    )
+    == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(app_dir, "gleam.toml"),
+      contents: "name = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nup_pkg = { path = \"../deps/up_pkg\" }\ngekko_up_pkg = { path = \"../deps/gekko_up_pkg\" }\n[tools.gekko.use_shims]\nup_pkg = \"gekko_up_pkg\"\n",
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(app_dir, "src/app.gleam"),
+      contents: "import up/used\npub fn main() -> String { used.greet() }\n",
+    )
+    == Ok(Nil)
+
+  let assert Ok(summary) = workspace.transpile_project(app_dir, out_dir)
+  assert list.contains(summary.emitted_modules, "up/used")
+  assert !list.contains(summary.emitted_modules, "up/unused")
+
+  let chk =
+    cmd.run("moon", ["check", "--deny-warn", "--target", "wasm"], out_dir)
+  assert chk.exit_code == 0
+
+  let _ = simplifile.delete(file_or_dir_at: base)
+  Nil
+}

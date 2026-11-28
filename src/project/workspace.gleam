@@ -167,15 +167,39 @@ pub fn transpile_project_with_options(
   let module_pkg_by_name =
     dict.map_values(module_meta_by_name, fn(_k, v) { v.0 })
 
+  let loaded_mod_specs =
+    list.fold(ir_modules, set.new(), fn(acc, m) {
+      let pkg = dict.get(module_pkg_by_name, m.module_name) |> result.unwrap("")
+      let acc = set.insert(acc, m.module_name)
+      case pkg {
+        "" -> acc
+        _ ->
+          acc
+          |> set.insert(pkg <> ":" <> m.module_name)
+          |> set.insert(pkg <> "." <> m.module_name)
+      }
+    })
+  let active_gleam_type_patches =
+    dict.filter(overlays.gleam_type_patches, fn(key, _patch) {
+      set.contains(loaded_mod_specs, type_patch_target_mod_spec(key))
+    })
+
   use #(ir_modules, table) <- result.try(
     gleam_patch.splice_gleam_patches_with_overlays(
       ir_modules,
       table,
-      overlays.gleam_type_patches,
+      active_gleam_type_patches,
       patch_mirrors,
       module_pkg_by_name,
     ),
   )
+
+  use _ <- result.try(type_baseline.check_baselines(
+    project_root,
+    module_pkg_by_name,
+    ir_modules,
+    discovered_versions,
+  ))
 
   let reach_report =
     reachability.analyze(
@@ -212,13 +236,6 @@ pub fn transpile_project_with_options(
     module_pkg_by_name,
     project_name,
     overlays.module_patches,
-  ))
-
-  use _ <- result.try(type_baseline.check_baselines(
-    project_root,
-    module_pkg_by_name,
-    ir_modules,
-    discovered_versions,
   ))
 
   use _ <- result.try(validate_reachable_dependency_externals(
@@ -650,6 +667,14 @@ fn prune_empty_parent_dirs(dir: String, stop_dir: String) -> Nil {
         }
         _ -> Nil
       }
+  }
+}
+
+fn type_patch_target_mod_spec(key: String) -> String {
+  case string.split(key, ".") |> list.reverse {
+    [_, ..rev_rest] if rev_rest != [] ->
+      rev_rest |> list.reverse |> string.join(".")
+    _ -> key
   }
 }
 

@@ -50,6 +50,13 @@ flowchart TD
 - **[MoonBit](https://www.moonbitlang.com/)** (`moon >= 0.1.20261104` / `moonc >= 0.10.20`; verified with release `0.10.22+124d61d05` (`moon 0.1.20261119` / `moonc v0.10.22`), pinned in [`.moonbit-version`](./.moonbit-version); required for the `moon.mod` / `moon.pkg` manifest format that `gekko` emits)
 - **`wasm-tools` and `wit-bindgen`** (`wit-bindgen-cli`) — needed only for WebAssembly Component (`gekko wit`) commands
 
+> [!NOTE]
+> The pinned versions come from [`.moonbit-version`](./.moonbit-version); a test
+> enforces they match the `pinned_*` constants in `src/project/cmd.gleam`. When
+> bumping, update both places, run `gleam test`, and (for `moonc` major/minor
+> changes) re-run `./scripts/test_ecosystem.sh`, since the emitted
+> `moon.mod`/`moon.pkg` format or codegen may be affected.
+
 ```bash
 git clone https://github.com/spiral-nights/gekko && cd gekko
 scripts/install.sh            # installs to ~/.local/bin/gekko
@@ -232,6 +239,8 @@ Standalone example projects are hosted in [`gekko_examples`](https://github.com/
 - **[`docs/SHIMS.md`](./docs/SHIMS.md)** — Companion shim & overlay reference (`[tools.gekko.use_shims]`, `[tools.gekko.shim_for]`, `patches/` + `#gekko.patch`, `[tools.gekko.target_branch]`, `gekko shim`).
 - **[`docs/SPEC.md`](./docs/SPEC.md)** — Full architectural specification, lowering rules, runtime design, and WIT bridge details.
 - **[`docs/SEMANTICS.md`](./docs/SEMANTICS.md)** — Runtime semantics, target behavior, and documented differences from Erlang/JS Gleam.
+- **[`docs/SPEC.md`](./docs/SPEC.md)** — Full architectural specification, pipeline walkthrough, lowering rules, runtime design, WIT bridge details, and key invariants.
+- **[`docs/DIAGNOSTICS.md`](./docs/DIAGNOSTICS.md)** — Diagnostic categories: when each class of error fires and how to fix it.
 - **[`docs/ROADMAP.md`](./docs/ROADMAP.md)** — Phased implementation plan, deliverables, and verification gates.
 - **[`docs/GLEAM_SYNTAX_MAP.md`](./docs/GLEAM_SYNTAX_MAP.md)** — Complete mapping from `glance` AST nodes to MoonBit lowering rules.
 - **[`LICENSE`](./LICENSE)** — MIT License.

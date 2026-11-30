@@ -74,7 +74,9 @@ gekko/
 ├── docs/
 │   ├── GUIDE.md
 │   ├── SHIMS.md
+│   ├── DIAGNOSTICS.md
 │   ├── SEMANTICS.md
+│   ├── GLEAM_SYNTAX_MAP.md
 │   ├── SPEC.md
 │   └── ROADMAP.md
 ├── src/
@@ -372,3 +374,47 @@ Because `gekko` emits pure MoonBit backed by `moonbitlang/core`, transpiled Glea
    - `moon build [--release] --target wasm`
    - `wasm-tools component embed --encoding utf16 <wit_dir> <core.wasm> -o build/moonbit/embedded.wasm`
    - `wasm-tools component new build/moonbit/embedded.wasm -o dist/<world>.wasm`
+
+---
+
+## 5. Data Flow Example
+
+To see the pipeline concretely, follow a single Gleam expression, `x |> f(_, 2)`:
+
+1. **Pre-pass** (`project/prepass.gleam`) records any FFI pragmas in the file
+   while preserving line numbers.
+2. **Staging** (`project/staging.gleam`) ensures `f`'s compiler-inferred
+   signature appears in the decoded package interface, even if `f` is
+   private.
+3. **Indexing** (`index/symbol_table.gleam`) records `f`'s arity (2) and
+   labeled-argument positions.
+4. **Lowering** (`lower/desugar.gleam`) rewrites the pipeline into
+   `FnCall(f, [x, int(2)])`, consulting the arity table for the `_`
+   placeholder's position.
+5. **Emission** (`emit/moonbit.gleam`) renders `f(x, 2)` into the module's
+   `.mbt` file, recording a `.gekko_sourcemap` entry pointing back at the
+   pipeline's source line. After `moon check`, `project/diagnostics.gleam`
+   uses that entry to annotate error output with
+   `↳ Gleam source: <file>:<line> (<symbol>)` lines.
+
+---
+
+## 6. Key Invariants
+
+These are enforced by the test suite and must hold after any change:
+
+- **Prelude sync**: `runtime/prelude/gprelude.mbt` and
+  `src/emit/prelude_runtime.gleam` must remain byte-identical
+  (`prelude_runtime_matches_disk_files_test`). Regenerate with
+  `scripts/sync_prelude.sh`.
+- **Pinned MoonBit toolchain**: `.moonbit-version` must match
+  `pinned_moonbit_release` / `pinned_moon_version` / `pinned_moonc_version`
+  in `src/project/cmd.gleam`
+  (`pinned_moonbit_version_matches_disk_file_test`).
+- **Fixture manifests**: never modify `fixtures/golden/*/gleam.toml`; they
+  intentionally use local relative paths for parity/golden testing.
+- **Temporary test projects**: never name a temporary Gleam test project
+  `*_test`.
+- **Numeric semantics**: Gleam `Int` lowers to MoonBit `Int64`; `panic`,
+  `todo`, and `let assert` lower to MoonBit `abort` (see
+  [`docs/SEMANTICS.md`](./SEMANTICS.md)).

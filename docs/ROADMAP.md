@@ -101,7 +101,7 @@ This roadmap organizes the build-out of `gekko` into six sequential, test-gated 
 - [x] **BitArray Tier 2:** Support arbitrary non-byte-aligned bit-level packing, `size(n)` expressions, signed/unsigned/endianness/float/UTF segments, and bit-level pattern matching in `gprelude.BitArray`.
 - [x] **Source-Mapped Diagnostics:** Emit `.gekko_sourcemap` and annotate `moon` compiler errors with originating `.gleam` file/line hints, plus `file:line:col` range and unmapped-external diagnostics.
 - [x] **Collision-Free Package Mapping & Incremental Builds:** Deterministic `resolve_module_pkg_dirs` disambiguation, write-if-changed emission, and parallel dependency interface extraction.
-- [ ] **Mutual Tail Recursion & Exported WIT Resources:** Lower mutually recursive tail calls on linear `wasm` / `js` / `native` and support exporting WIT `resource` handles.
+- [x] **Mutual Tail Recursion & Exported WIT Resources:** Lower mutually recursive tail calls on linear `wasm` / `js` / `native` and support exporting WIT `resource` handles.
 - [x] **Upstream Hex FFI Overlay Packs:** Companion shim packages (`[tools.gekko.use_shims]`, `[tools.gekko.shim_for]`, `patches/` + `#gekko.patch`, `[tools.gekko.target_branch]`, `gekko shim inspect|init` — see [`docs/SHIMS.md`](./SHIMS.md)) allowing unmodified upstream Hex packages to be transpiled without forking.
 
 ### Verification Gate

@@ -539,18 +539,172 @@ pub fn wit_include_multiversion_and_imported_resource_test() {
   Nil
 }
 
-pub fn wit_exported_resource_reports_clear_error_test() {
+pub fn wit_dual_import_export_resource_reports_clear_error_test() {
   let wit_dir = "build/test_fixtures/wit_exp_res"
   let _ = simplifile.delete(file_or_dir_at: wit_dir)
   assert simplifile.create_directory_all(wit_dir) == Ok(Nil)
   assert simplifile.write(
       to: filepath.join(wit_dir, "world.wit"),
-      contents: "package demo:exp@0.1.0;\ninterface g {\n  resource box { constructor(v: s32); }\n}\nworld app { export g; }\n",
+      contents: "package demo:exp@0.1.0;\ninterface g {\n  resource box { constructor(v: s32); }\n}\nworld app {\n  import g;\n  export g;\n}\n",
     )
     == Ok(Nil)
 
   let assert Error(err) = wit_parser.load_wit_dir(wit_dir, None)
-  assert string.contains(err, "Exported WIT resource")
+  assert string.contains(err, "cannot be both imported and exported")
   let _ = simplifile.delete(file_or_dir_at: wit_dir)
+  Nil
+}
+
+pub fn wit_exported_resource_end_to_end_test() {
+  let root = "build/test_fixtures/wit_exp_res_e2e"
+  let wit_dir = filepath.join(root, "wit")
+  let out_dir = filepath.join(root, "build/moonbit")
+  let _ = simplifile.delete(file_or_dir_at: root)
+  assert simplifile.create_directory_all(filepath.join(root, "src")) == Ok(Nil)
+  assert simplifile.create_directory_all(wit_dir) == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(root, "gleam.toml"),
+      contents: "name = \"wit_exp_res_e2e\"\nversion = \"0.1.0\"\n",
+    )
+    == Ok(Nil)
+
+  let wit_src =
+    "package demo:exp@0.1.0;\n\n"
+    <> "interface a {\n"
+    <> "  resource counter {\n"
+    <> "    constructor(init: s32);\n"
+    <> "    inc: func(delta: s32) -> s32;\n"
+    <> "    value: func() -> s32;\n"
+    <> "    from-pair: static func(a: s32, b: s32) -> counter;\n"
+    <> "    clone-from: static func(other: borrow<counter>) -> own<counter>;\n"
+    <> "  }\n"
+    <> "  resource token;\n"
+    <> "  record pair {\n"
+    <> "    c: own<counter>,\n"
+    <> "    label: string,\n"
+    <> "  }\n"
+    <> "  make-pair: func(init: s32, label: string) -> pair;\n"
+    <> "  unpack-pair: func(p: pair) -> s32;\n"
+    <> "  read-ref: func(c: borrow<counter>) -> s32;\n"
+    <> "  consume: func(c: own<counter>) -> s32;\n"
+    <> "  passthrough: func(c: own<counter>) -> own<counter>;\n"
+    <> "}\n\n"
+    <> "interface b {\n"
+    <> "  use a.{counter};\n"
+    <> "  read-it: func(c: borrow<counter>) -> s32;\n"
+    <> "  make-it: func(n: s32) -> own<counter>;\n"
+    <> "}\n\n"
+    <> "world app {\n"
+    <> "  export a;\n"
+    <> "  export b;\n"
+    <> "}\n"
+
+  assert simplifile.write(
+      to: filepath.join(wit_dir, "world.wit"),
+      contents: wit_src,
+    )
+    == Ok(Nil)
+
+  let assert Ok(resolved) = wit_parser.load_wit_dir(wit_dir, Some("app"))
+  let assert Ok(report) = gleam_gen.generate_project_bindings(resolved, root)
+  assert list.contains(report.written_files, "src/wit/a_types.gleam")
+  assert list.contains(report.created_stubs, "src/a.gleam")
+  assert list.contains(report.created_stubs, "src/b.gleam")
+
+  let assert Ok(a_types_src) =
+    simplifile.read(filepath.join(root, "src/wit/a_types.gleam"))
+  assert string.contains(
+    a_types_src,
+    "pub type Counter {\n  Counter(rep: Int)\n}",
+  )
+  assert string.contains(a_types_src, "pub type Token {\n  Token(rep: Int)\n}")
+  assert string.contains(
+    a_types_src,
+    "Pair(\n    c: Counter,\n    label: String,\n  )",
+  )
+
+  let assert Ok(a_stub_src) =
+    simplifile.read(filepath.join(root, "src/a.gleam"))
+  assert string.contains(a_stub_src, "pub fn new_counter(init: Int) -> Counter")
+  assert string.contains(
+    a_stub_src,
+    "pub fn drop_counter(self: Counter) -> Nil",
+  )
+  assert string.contains(a_stub_src, "pub fn drop_token(self: Token) -> Nil")
+
+  let a_impl =
+    "import wit/a_types.{type Counter, type Pair, type Token, Counter, Pair}\n\n"
+    <> "pub fn new_counter(init: Int) -> Counter {\n  Counter(rep: init)\n}\n\n"
+    <> "pub fn counter_inc(self: Counter, delta: Int) -> Int {\n  self.rep + delta\n}\n\n"
+    <> "pub fn counter_value(self: Counter) -> Int {\n  self.rep\n}\n\n"
+    <> "pub fn counter_from_pair(a: Int, b: Int) -> Counter {\n  Counter(rep: a + b)\n}\n\n"
+    <> "pub fn counter_clone_from(other: Counter) -> Counter {\n  Counter(rep: other.rep)\n}\n\n"
+    <> "pub fn drop_counter(self: Counter) -> Nil {\n  let _ = self\n  Nil\n}\n\n"
+    <> "pub fn drop_token(self: Token) -> Nil {\n  let _ = self\n  Nil\n}\n\n"
+    <> "pub fn make_pair(init: Int, label: String) -> Pair {\n  Pair(c: Counter(rep: init), label: label)\n}\n\n"
+    <> "pub fn unpack_pair(p: Pair) -> Int {\n  p.c.rep\n}\n\n"
+    <> "pub fn read_ref(c: Counter) -> Int {\n  c.rep\n}\n\n"
+    <> "pub fn consume(c: Counter) -> Int {\n  c.rep\n}\n\n"
+    <> "pub fn passthrough(c: Counter) -> Counter {\n  c\n}\n"
+
+  let b_impl =
+    "import wit/a_types.{type Counter, Counter}\n\n"
+    <> "pub fn read_it(c: Counter) -> Int {\n  c.rep\n}\n\n"
+    <> "pub fn make_it(n: Int) -> Counter {\n  Counter(rep: n)\n}\n"
+
+  assert simplifile.write(
+      to: filepath.join(root, "src/a.gleam"),
+      contents: a_impl,
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(root, "src/b.gleam"),
+      contents: b_impl,
+    )
+    == Ok(Nil)
+
+  let check_gleam = cmd.run(command: "gleam", args: ["check"], cwd: root)
+  assert check_gleam.exit_code == 0
+
+  let assert Ok(summary) =
+    wit_bridge.bridge_wit_workspace(root, out_dir, wit_dir, Some("app"))
+  let check_res =
+    cmd.run(
+      command: "moon",
+      args: ["check", "--deny-warn", "--target", "wasm"],
+      cwd: out_dir,
+    )
+  assert check_res.exit_code == 0
+
+  let comp_path = filepath.join(out_dir, "dist/app-rel.wasm")
+  case
+    wit_bridge.bundle_component_with_profile(
+      summary,
+      Some("app"),
+      comp_path,
+      True,
+    )
+  {
+    Ok(built) -> {
+      assert built == comp_path
+      assert simplifile.is_file(comp_path) == Ok(True)
+      let inspect_res =
+        cmd.run(
+          command: "wasm-tools",
+          args: ["component", "wit", comp_path],
+          cwd: ".",
+        )
+      assert inspect_res.exit_code == 0
+      assert string.contains(inspect_res.output, "resource counter")
+      assert string.contains(inspect_res.output, "export demo:exp/a@0.1.0;")
+      assert string.contains(inspect_res.output, "export demo:exp/b@0.1.0;")
+    }
+    Error(msg) -> {
+      assert string.contains(msg, "wasm-tools")
+    }
+  }
+
+  let _ = simplifile.delete(file_or_dir_at: root)
   Nil
 }

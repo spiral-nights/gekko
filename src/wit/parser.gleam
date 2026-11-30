@@ -392,6 +392,16 @@ fn validate_resolved(
   world: WitWorld,
   interfaces: Dict(String, WitInterface),
 ) -> Result(Nil, String) {
+  let imported_keys =
+    list.filter_map(world.items, fn(item) {
+      case item {
+        WorldImportIface(ref) ->
+          Ok(resolve_iface_key_in(interfaces, root_pkg, ref))
+        _ -> Error(Nil)
+      }
+    })
+    |> set.from_list
+
   use _ <- result.try(
     list.try_each(world.items, fn(item) {
       case item {
@@ -409,6 +419,7 @@ fn validate_resolved(
           }
         }
         WorldExportIface(ref) -> {
+          let key = resolve_iface_key_in(interfaces, root_pkg, ref)
           case lookup_interface(interfaces, root_pkg, ref) {
             Ok(iface) -> {
               let has_resource =
@@ -418,12 +429,12 @@ fn validate_resolved(
                     _ -> False
                   }
                 })
-              case has_resource {
+              case has_resource && set.contains(imported_keys, key) {
                 True ->
                   Error(
-                    "Exported WIT resource in interface '"
+                    "WIT interface '"
                     <> iface.name
-                    <> "' is not supported yet (imported resources are supported)",
+                    <> "' containing a resource cannot be both imported and exported in the same world",
                   )
                 False -> Ok(Nil)
               }
@@ -431,7 +442,7 @@ fn validate_resolved(
             Error(_) ->
               Error(
                 "Unknown WIT interface '"
-                <> resolve_iface_key_in(interfaces, root_pkg, ref)
+                <> key
                 <> "' referenced in world '"
                 <> world.name
                 <> "'",

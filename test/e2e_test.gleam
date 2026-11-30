@@ -1449,3 +1449,125 @@ pub fn stale_pruned_package_dir_cleanup_e2e_test() {
   let _ = simplifile.delete(file_or_dir_at: root)
   Nil
 }
+
+pub fn e2e_mutual_tco_test() {
+  let root = "build/test_fixtures/mutual_tco_e2e"
+  let out_dir = "build/test_fixtures/mutual_tco_e2e_mbt"
+  let _ = simplifile.delete(file_or_dir_at: root)
+  let _ = simplifile.delete(file_or_dir_at: out_dir)
+  assert simplifile.create_directory_all(filepath.join(root, "src")) == Ok(Nil)
+  assert simplifile.create_directory_all(filepath.join(root, "test")) == Ok(Nil)
+
+  assert simplifile.write(
+      to: filepath.join(root, "gleam.toml"),
+      contents: "name = \"mutual_tco_e2e\"\nversion = \"0.1.0\"\n",
+    )
+    == Ok(Nil)
+
+  let lib_src =
+    "pub fn is_even(n: Int) -> Bool {\n"
+    <> "  case n {\n"
+    <> "    0 -> True\n"
+    <> "    _ -> is_odd(n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn is_odd(n: Int) -> Bool {\n"
+    <> "  case n {\n"
+    <> "    0 -> False\n"
+    <> "    _ -> is_even(n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn ping(count n: Int, acc total: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> total\n"
+    <> "    False -> pong(acc: total + 1, count: n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn pong(count n: Int, acc total: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> total\n"
+    <> "    False -> pang(count: n - 1, acc: total + 2)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn pang(count n: Int, acc total: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> total\n"
+    <> "    False -> ping(acc: total + 3, count: n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn take_even(xs: List(a), acc: List(a)) -> List(a) {\n"
+    <> "  case xs {\n"
+    <> "    [] -> acc\n"
+    <> "    [x, ..rest] -> take_odd(rest, [x, ..acc])\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn take_odd(xs: List(a), acc: List(a)) -> List(a) {\n"
+    <> "  case xs {\n"
+    <> "    [] -> acc\n"
+    <> "    [_, ..rest] -> take_even(rest, acc)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn build_list(n: Int, acc: List(Int)) -> List(Int) {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> acc\n"
+    <> "    False -> build_list(n - 1, [n, ..acc])\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn list_len(xs: List(a), acc: Int) -> Int {\n"
+    <> "  case xs {\n"
+    <> "    [] -> acc\n"
+    <> "    [_, ..rest] -> list_len(rest, acc + 1)\n"
+    <> "  }\n"
+    <> "}\n"
+
+  let test_src =
+    "import mutual_tco_e2e\n\n"
+    <> "pub fn main() -> Nil {\n"
+    <> "  deep_even_odd_test()\n"
+    <> "  three_way_labeled_test()\n"
+    <> "  poly_mutual_list_test()\n"
+    <> "  Nil\n"
+    <> "}\n\n"
+    <> "pub fn deep_even_odd_test() {\n"
+    <> "  assert mutual_tco_e2e.is_even(100_000) == True\n"
+    <> "  assert mutual_tco_e2e.is_odd(100_000) == False\n"
+    <> "  assert mutual_tco_e2e.is_odd(100_001) == True\n"
+    <> "}\n\n"
+    <> "pub fn three_way_labeled_test() {\n"
+    <> "  assert mutual_tco_e2e.ping(count: 60_000, acc: 0) == 120_000\n"
+    <> "}\n\n"
+    <> "pub fn poly_mutual_list_test() {\n"
+    <> "  let xs = mutual_tco_e2e.build_list(20_000, [])\n"
+    <> "  let evens = mutual_tco_e2e.take_even(xs, [])\n"
+    <> "  assert mutual_tco_e2e.list_len(evens, 0) == 10_000\n"
+    <> "}\n"
+
+  assert simplifile.write(
+      to: filepath.join(root, "src/mutual_tco_e2e.gleam"),
+      contents: lib_src,
+    )
+    == Ok(Nil)
+  assert simplifile.write(
+      to: filepath.join(root, "test/mutual_tco_e2e_test.gleam"),
+      contents: test_src,
+    )
+    == Ok(Nil)
+
+  let gleam_res = cmd.run(command: "gleam", args: ["test"], cwd: root)
+  assert gleam_res.exit_code == 0
+
+  let assert Ok(_) = workspace.transpile_project(root, out_dir)
+  let chk =
+    cmd.run(
+      command: "moon",
+      args: ["check", "--deny-warn", "--target", "wasm"],
+      cwd: out_dir,
+    )
+  assert chk.exit_code == 0
+
+  test_helpers.assert_all_moonbit_targets_ok(out_dir, "passed: 3, failed: 0")
+
+  let _ = simplifile.delete(file_or_dir_at: root)
+  let _ = simplifile.delete(file_or_dir_at: out_dir)
+  Nil
+}

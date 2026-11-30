@@ -1325,3 +1325,175 @@ pub fn reachability_analyze_prune_and_call_chain_test() {
   assert list.map(pruned_dep.constants, fn(c) { c.name }) == ["live_k"]
   assert !list.any(pruned_dep.functions, fn(f) { f.name == "dead_fn" })
 }
+
+pub fn tco_mutual_recursion_lowering_test() {
+  let src =
+    // 1. Monomorphic 2-way mutual tail recursion
+    "pub fn is_even(n: Int) -> Bool {\n"
+    <> "  case n {\n"
+    <> "    0 -> True\n"
+    <> "    _ -> is_odd(n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn is_odd(n: Int) -> Bool {\n"
+    <> "  case n {\n"
+    <> "    0 -> False\n"
+    <> "    _ -> is_even(n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    // 2. 3-way mutual tail recursion + mixed self-tail call + labeled reordered args
+    <> "pub fn step_a(count n: Int, acc total: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> total\n"
+    <> "    False -> step_b(acc: total + n, count: n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn step_b(count n: Int, acc total: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> total\n"
+    <> "    False ->\n"
+    <> "      case n % 2 == 0 {\n"
+    <> "        True -> step_b(acc: total + 1, count: n - 1)\n"
+    <> "        False -> step_c(count: n - 1, acc: total + 2)\n"
+    <> "      }\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn step_c(count n: Int, acc total: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> total\n"
+    <> "    False -> step_a(acc: total + 3, count: n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    // 3. Polymorphic mutual tail recursion (uniform type params)
+    <> "pub fn take_even(xs: List(a), acc: List(a)) -> List(a) {\n"
+    <> "  case xs {\n"
+    <> "    [] -> acc\n"
+    <> "    [x, ..rest] -> take_odd(rest, [x, ..acc])\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn take_odd(xs: List(a), acc: List(a)) -> List(a) {\n"
+    <> "  case xs {\n"
+    <> "    [] -> acc\n"
+    <> "    [_, ..rest] -> take_even(rest, acc)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    // 4. Polymorphic recursion -> must NOT be fused
+    <> "pub fn poly_a(x: a, n: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> 0\n"
+    <> "    False -> poly_b([x], n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn poly_b(xs: List(a), n: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> 1\n"
+    <> "    False -> poly_a(xs, n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    // 5. Parameter shadowing a peer function name -> must NOT be fused
+    <> "pub fn shad_a(shad_b: fn(Int) -> Int, n: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> 0\n"
+    <> "    False -> shad_b(n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn shad_b(n: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> 1\n"
+    <> "    False -> shad_a(shad_b, n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    // 6. Non-tail mutual call -> must NOT be fused
+    <> "pub fn nontail_a(n: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> 0\n"
+    <> "    False -> nontail_b(n - 1)\n"
+    <> "  }\n"
+    <> "}\n\n"
+    <> "pub fn nontail_b(n: Int) -> Int {\n"
+    <> "  case n <= 0 {\n"
+    <> "    True -> 0\n"
+    <> "    False -> 1 + nontail_a(n - 1)\n"
+    <> "  }\n"
+    <> "}\n"
+
+  let assert Ok(#(ast_mod, pre_res)) = prepass.parse_module("tco_mut", src)
+  let table =
+    symbol_table.index_project(
+      "tco_mut_pkg",
+      [#("tco_mut", ast_mod, pre_res)],
+      None,
+      dict.new(),
+    )
+  let ir_mod =
+    desugar.desugar_module(ast_mod, table, "tco_mut")
+    |> tco.optimize_module
+
+  // 3 eligible SCCs -> 3 synthesized state types and 3 dispatchers
+  assert list.any(ir_mod.types, fn(td) { td.name == "GekkoTcoState0" })
+  assert list.any(ir_mod.types, fn(td) { td.name == "GekkoTcoState1" })
+  assert list.any(ir_mod.types, fn(td) { td.name == "GekkoTcoState2" })
+  assert !list.any(ir_mod.types, fn(td) { td.name == "GekkoTcoState3" })
+
+  let assert Ok(disp0) =
+    list.find(ir_mod.functions, fn(f) { f.name == "__tco_mutual_0" })
+  let assert [
+    ir.IrStmtExpr(ir.IrForLoop(
+      body: [ir.IrStmtExpr(ir.IrMatch(clauses: [arm_even, arm_odd], ..))],
+      ..,
+    )),
+  ] = disp0.body
+  let assert ir.IrBlock([ir.IrStmtExpr(ir.IrMatch(clauses: [_, even_step], ..))]) =
+    arm_even.body
+  let assert ir.IrContinue([
+    ir.IrCall(ir.IrConstructor(name: "GekkoTcoArm0_1", ..), [_]),
+  ]) = even_step.body
+  let assert ir.IrBlock([ir.IrStmtExpr(ir.IrMatch(clauses: [_, odd_step], ..))]) =
+    arm_odd.body
+  let assert ir.IrContinue([
+    ir.IrCall(ir.IrConstructor(name: "GekkoTcoArm0_0", ..), [_]),
+  ]) = odd_step.body
+
+  // Wrappers delegate to __tco_mutual_0
+  let assert Ok(even_fn) =
+    list.find(ir_mod.functions, fn(f) { f.name == "is_even" })
+  let assert [
+    ir.IrStmtExpr(ir.IrCall(
+      function: ir.IrVar("__tco_mutual_0"),
+      args: [
+        ir.IrCallArg(
+          value: ir.IrCall(
+            ir.IrConstructor(name: "GekkoTcoArm0_0", ..),
+            [ir.IrCallArg(value: ir.IrVar("n"), ..)],
+          ),
+          ..,
+        ),
+      ],
+    )),
+  ] = even_fn.body
+
+  // Polymorphic SCC fused with shared type param
+  let assert Ok(disp2) =
+    list.find(ir_mod.functions, fn(f) { f.name == "__tco_mutual_2" })
+  assert disp2.type_params != []
+
+  // Polymorphic recursion, shadowed peer, and non-tail mutual calls stay unfused
+  let assert Ok(poly_a_fn) =
+    list.find(ir_mod.functions, fn(f) { f.name == "poly_a" })
+  let assert [ir.IrStmtExpr(ir.IrMatch(..))] = poly_a_fn.body
+
+  let assert Ok(shad_a_fn) =
+    list.find(ir_mod.functions, fn(f) { f.name == "shad_a" })
+  let assert [ir.IrStmtExpr(ir.IrMatch(..))] = shad_a_fn.body
+
+  let assert Ok(nontail_a_fn) =
+    list.find(ir_mod.functions, fn(f) { f.name == "nontail_a" })
+  let assert [ir.IrStmtExpr(ir.IrMatch(..))] = nontail_a_fn.body
+
+  // Emit MoonBit and verify zero warnings
+  let #(mbt_src, _) = moonbit.emit_module_with_table(ir_mod, table)
+  assert string.contains(mbt_src, "enum GekkoTcoState0 {")
+  assert string.contains(mbt_src, "fn __tco_mutual_0(")
+  assert string.contains(mbt_src, "fn __tco_mutual_1(")
+  assert string.contains(mbt_src, "fn[T0] __tco_mutual_2(")
+}

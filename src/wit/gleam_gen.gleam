@@ -43,32 +43,6 @@ pub fn generate_project_bindings(
 ) -> Result(WitGenReport, String) {
   let reachable_keys = collect_reachable_iface_keys(resolved)
 
-  // 1. Emit type modules (`src/wit/..._types.gleam`) for every reachable
-  //    interface that declares types.
-  use rev_written <- result.try(
-    list.try_fold(reachable_keys, [], fn(acc, key) {
-      case dict.get(resolved.interfaces, key) {
-        Error(_) -> Ok(acc)
-        Ok(iface) ->
-          case iface.types {
-            [] -> Ok(acc)
-            _ -> {
-              let mod_path = gleam_types_module(resolved.root_pkg, iface)
-              let rel_path = "src/" <> mod_path <> ".gleam"
-              let content = render_types_module(resolved, iface)
-              use _ <- result.try(fs.write_text(
-                filepath.join(project_root, rel_path),
-                content,
-              ))
-              Ok([rel_path, ..acc])
-            }
-          }
-      }
-    }),
-  )
-
-  // 2. Emit import modules (`src/wit/<iface>.gleam`) and starter export stubs
-  //    (`src/<iface>.gleam`).
   let imported_iface_keys =
     list.filter_map(resolved.world.items, fn(item) {
       case item {
@@ -89,6 +63,41 @@ pub fn generate_project_bindings(
     })
     |> list.unique
 
+  let imported_key_set = set.from_list(imported_iface_keys)
+  let exported_only_keys =
+    list.filter(exported_iface_keys, fn(k) {
+      !set.contains(imported_key_set, k)
+    })
+    |> set.from_list
+
+  // 1. Emit type modules (`src/wit/..._types.gleam`) for every reachable
+  //    interface that declares types.
+  use rev_written <- result.try(
+    list.try_fold(reachable_keys, [], fn(acc, key) {
+      case dict.get(resolved.interfaces, key) {
+        Error(_) -> Ok(acc)
+        Ok(iface) ->
+          case iface.types {
+            [] -> Ok(acc)
+            _ -> {
+              let mod_path = gleam_types_module(resolved.root_pkg, iface)
+              let rel_path = "src/" <> mod_path <> ".gleam"
+              let is_exported_only = set.contains(exported_only_keys, key)
+              let content =
+                render_types_module(resolved, iface, is_exported_only)
+              use _ <- result.try(fs.write_text(
+                filepath.join(project_root, rel_path),
+                content,
+              ))
+              Ok([rel_path, ..acc])
+            }
+          }
+      }
+    }),
+  )
+
+  // 2. Emit import modules (`src/wit/<iface>.gleam`) and starter export stubs
+  //    (`src/<iface>.gleam`).
   use rev_written <- result.try(
     list.try_fold(imported_iface_keys, rev_written, fn(acc, key) {
       case dict.get(resolved.interfaces, key) {
@@ -253,7 +262,11 @@ pub fn build_use_map(
   })
 }
 
-fn render_types_module(resolved: ResolvedWit, iface: WitInterface) -> String {
+fn render_types_module(
+  resolved: ResolvedWit,
+  iface: WitInterface,
+  is_exported_only: Bool,
+) -> String {
   let use_map = build_use_map(iface.pkg, iface.uses)
   let init_coll = ImportCollector(need_option: False, type_imports: dict.new())
 
@@ -261,7 +274,7 @@ fn render_types_module(resolved: ResolvedWit, iface: WitInterface) -> String {
     list.fold(iface.types, #([], init_coll), fn(acc, td) {
       let #(defs_acc, coll) = acc
       let #(code, next_coll) =
-        render_type_def(td, iface, use_map, resolved, coll)
+        render_type_def(td, iface, is_exported_only, use_map, resolved, coll)
       #([code, ..defs_acc], next_coll)
     })
 
@@ -274,6 +287,7 @@ fn render_types_module(resolved: ResolvedWit, iface: WitInterface) -> String {
 fn render_type_def(
   td: WitTypeDef,
   iface: WitInterface,
+  is_exported_only: Bool,
   use_map: Dict(String, #(String, String)),
   resolved: ResolvedWit,
   coll: ImportCollector,
@@ -357,16 +371,24 @@ fn render_type_def(
 
     WitResource(name:, ..) -> {
       let ty_name = gleam_type_name(name)
-      let adapter_pkg = moonbit_imp_adapter_pkg(iface)
-      #(
-        "/// @external_type(moonbit, \""
-          <> adapter_pkg
-          <> "\", \""
-          <> ty_name
-          <> "\")\npub type "
-          <> ty_name,
-        coll,
-      )
+      case is_exported_only {
+        True -> #(
+          "pub type " <> ty_name <> " {\n  " <> ty_name <> "(rep: Int)\n}",
+          coll,
+        )
+        False -> {
+          let adapter_pkg = moonbit_imp_adapter_pkg(iface)
+          #(
+            "/// @external_type(moonbit, \""
+              <> adapter_pkg
+              <> "\", \""
+              <> ty_name
+              <> "\")\npub type "
+              <> ty_name,
+            coll,
+          )
+        }
+      }
     }
   }
 }
@@ -540,7 +562,7 @@ fn render_export_stub_module(
   let use_map = build_use_map(iface.pkg, iface.uses)
   let init_coll = ImportCollector(need_option: False, type_imports: dict.new())
 
-  let #(rev_fns, final_coll) =
+  let #(rev_fns, coll1) =
     list.fold(iface.funcs, #([], init_coll), fn(acc, f) {
       let #(fns_acc, coll) = acc
       let #(code, next_coll) =
@@ -548,9 +570,77 @@ fn render_export_stub_module(
       #([code, ..fns_acc], next_coll)
     })
 
+  let #(rev_res_fns, final_coll) =
+    list.fold(iface.types, #(rev_fns, coll1), fn(acc, td) {
+      case td {
+        WitResource(name:, methods:) ->
+          render_resource_export_stub_funcs(
+            name,
+            methods,
+            iface,
+            use_map,
+            resolved,
+            acc.0,
+            acc.1,
+          )
+        _ -> acc
+      }
+    })
+
   let header = "// Starter stub generated by gekko wit gen — safe to edit.\n\n"
   let imports = render_imports(final_coll)
-  header <> imports <> string.join(list.reverse(rev_fns), "\n\n") <> "\n"
+  header <> imports <> string.join(list.reverse(rev_res_fns), "\n\n") <> "\n"
+}
+
+fn render_resource_export_stub_funcs(
+  res_name: String,
+  methods: List(ast.WitResourceMethod),
+  iface: WitInterface,
+  use_map: Dict(String, #(String, String)),
+  resolved: ResolvedWit,
+  rev_fns: List(String),
+  coll: ImportCollector,
+) -> #(List(String), ImportCollector) {
+  let res_snake = kebab_to_snake(res_name)
+  let res_type = WitNamed(res_name)
+  let #(rev_after_methods, coll1) =
+    list.fold(methods, #(rev_fns, coll), fn(acc, m) {
+      let #(fns_acc, c) = acc
+      let fake_func = case m.kind {
+        ResourceConstructor ->
+          ast.WitFunc(
+            name: "new-" <> res_name,
+            params: m.params,
+            result: Some(res_type),
+          )
+        ResourceMethod ->
+          ast.WitFunc(
+            name: res_snake <> "-" <> m.name,
+            params: [#("self", res_type), ..m.params],
+            result: m.result,
+          )
+        ResourceStatic ->
+          ast.WitFunc(
+            name: res_snake <> "-" <> m.name,
+            params: m.params,
+            result: m.result,
+          )
+      }
+      let #(code, next_c) =
+        render_export_stub_func(fake_func, Some(iface), use_map, resolved, c)
+      #([code, ..fns_acc], next_c)
+    })
+  let drop_func =
+    ast.WitFunc(
+      name: "drop-" <> res_name,
+      params: [#("self", res_type)],
+      result: None,
+    )
+  let drop_ident = gleam_value_ident(drop_func.name)
+  let #(drop_sig, _param_idents, coll2) =
+    render_fn_sig(drop_func, drop_ident, Some(iface), use_map, resolved, coll1)
+  let drop_code = "pub fn " <> drop_sig <> " {\n  let _ = self\n  Nil\n}"
+  #([drop_code, ..rev_after_methods], coll2)
 }
 
 fn render_world_export_stub_module(

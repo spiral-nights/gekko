@@ -222,7 +222,7 @@ Gleam has no `for` or `while` loops; iteration relies on tail recursion. Without
   This compiles with zero deprecation warnings and guarantees $O(1)$ stack space across **every** MoonBit backend (`wasm-gc`, `wasm`, `js`, `native`).
 
 - **Mutual Tail Recursion:**
-  Mutually recursive tail calls (`even(n)` $\leftrightarrow$ `odd(n)`) are emitted as direct calls; `--target wasm-gc` leverages Wasm `return_call` instructions natively, while linear `--target wasm` can enable `--wasm-tail-call` where supported by the host runtime.
+  In `lower/tco.gleam`, intra-module strongly connected components (SCCs) of mutually tail-recursive functions sharing compatible return types and uniform (non-polymorphically-recursive) type parameters are fused into a private tagged state `enum` (`GekkoTcoState*`) and a shared functional `for` state-machine dispatcher (`__tco_mutual_*`), while each original function delegates to the dispatcher. This guarantees $O(1)$ stack space across `wasm`, `wasm-gc`, `js`, and `native`. Ineligible SCCs (heterogeneous return types or polymorphic recursion) fall back to direct calls.
 
 ---
 
@@ -369,7 +369,7 @@ Because `gekko` emits pure MoonBit backed by `moonbitlang/core`, transpiled Glea
    wit-bindgen moonbit <wit_dir> --out-dir build/moonbit --derive-debug --derive-eq
    ```
 2. `wit-bindgen moonbit` generates import interfaces under `build/moonbit/interface/...` and export stubs under `build/moonbit/gen/world/<world_name>/stub.mbt`.
-3. `emit/wit_bridge.gleam` inspects the generated `stub.mbt` signatures and populates each export body by converting boundary types (`Array[T]` $\leftrightarrow$ `@gprelude.GList[T]`, `Option[T]` $\leftrightarrow$ `Option[T]`, `Result[T, E]` $\leftrightarrow$ `Result[T, E]`, imported `resource` handles via `@external_type`) and delegating to the transpiled Gleam module function.
+3. `emit/wit_bridge.gleam` inspects the generated `stub.mbt` signatures and populates each export body by converting boundary types (`Array[T]` $\leftrightarrow$ `@gprelude.GList[T]`, `Option[T]` $\leftrightarrow$ `Option[T]`, `Result[T, E]` $\leftrightarrow$ `Result[T, E]`, imported `resource` handles via `@external_type`, and exported `resource` handles via `rep: Int` wrappers with `new` / `rep` / `drop` / `dtor` Canonical ABI adapters) and delegating to the transpiled Gleam module function.
 4. `gekko wit build [--release]` runs:
    - `moon build [--release] --target wasm`
    - `wasm-tools component embed --encoding utf16 <wit_dir> <core.wasm> -o build/moonbit/embedded.wasm`

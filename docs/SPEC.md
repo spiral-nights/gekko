@@ -77,8 +77,7 @@ gekko/
 │   ├── DIAGNOSTICS.md
 │   ├── SEMANTICS.md
 │   ├── GLEAM_SYNTAX_MAP.md
-│   ├── SPEC.md
-│   └── ROADMAP.md
+│   └── SPEC.md
 ├── src/
 │   ├── gekko.gleam                # CLI entrypoint (`check`, `build`, `test`, `run`, `wit`, `moonbit`)
 │   ├── gekko_ffi.erl              # Erlang FFI (process runner, env, `:zip` reader, SHA-256)

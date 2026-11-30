@@ -241,7 +241,6 @@ Standalone example projects are hosted in [`gekko_examples`](https://github.com/
 - **[`docs/SEMANTICS.md`](./docs/SEMANTICS.md)** — Runtime semantics, target behavior, and documented differences from Erlang/JS Gleam.
 - **[`docs/SPEC.md`](./docs/SPEC.md)** — Full architectural specification, pipeline walkthrough, lowering rules, runtime design, WIT bridge details, and key invariants.
 - **[`docs/DIAGNOSTICS.md`](./docs/DIAGNOSTICS.md)** — Diagnostic categories: when each class of error fires and how to fix it.
-- **[`docs/ROADMAP.md`](./docs/ROADMAP.md)** — Phased implementation plan, deliverables, and verification gates.
 - **[`docs/GLEAM_SYNTAX_MAP.md`](./docs/GLEAM_SYNTAX_MAP.md)** — Complete mapping from `glance` AST nodes to MoonBit lowering rules.
 - **[`LICENSE`](./LICENSE)** — MIT License.
 
@@ -263,7 +262,7 @@ Measured with `gekko 0.1.0` (`gleam 1.19.2`, `moon 0.1.20261119`) using `--relea
 
 - **Fixed-width 64-bit `Int`s and runtime differences:** Gleam `Int` maps to signed 64-bit `Int64` with wrapping overflow rather than Erlang arbitrary-precision integers (or JS 53-bit safe integers). See [`docs/SEMANTICS.md`](./docs/SEMANTICS.md) for the full list of documented differences.
 - **Testing MoonBit FFI code:** `gleam test` runs on Erlang/JS and cannot execute `@external(moonbit, ...)` functions unless they also provide an Erlang/JS external or pure-Gleam fallback. Use `gekko test` to transpile and run tests on MoonBit targets.
-- **Mutual tail recursion & exported WIT resources:** Self-recursive tail calls are lowered to MoonBit `for` loops, while mutually recursive functions are not yet tail-call optimized. Imported WIT `resource` handles (`own<T>`, `borrow<T>`) are supported, while exported WIT resources are not yet supported.
+- **WIT resources:** Both imported and exported WIT `resource` handles are supported. Importing and exporting the same interface's resource in one world is not supported and reports a clear error.
 
 ## Contributing
 

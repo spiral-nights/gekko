@@ -794,7 +794,11 @@ pub fn polymorphic_constants_e2e_test() {
     )
     == Ok(Nil)
 
-  let defs_src = "pub const empty = []\n" <> "pub const ok_zero = Ok(0)\n"
+  let defs_src =
+    "pub type Target {\n  Erlang\n  JavaScript\n}\n\n"
+    <> "pub const current_target = JavaScript\n"
+    <> "pub const empty = []\n"
+    <> "pub const ok_zero = Ok(0)\n"
 
   let main_src =
     "import defs\n\n"
@@ -804,7 +808,11 @@ pub fn polymorphic_constants_e2e_test() {
     <> "  let ys: List(String) = local_empty\n"
     <> "  let r1: Result(Int, String) = defs.ok_zero\n"
     <> "  let r2: Result(Int, Bool) = defs.ok_zero\n"
-    <> "  xs == [] && ys == [] && r1 == Ok(0) && r2 == Ok(0)\n"
+    <> "  let t = case defs.current_target {\n"
+    <> "    defs.Erlang -> 1\n"
+    <> "    defs.JavaScript -> 2\n"
+    <> "  }\n"
+    <> "  xs == [] && ys == [] && r1 == Ok(0) && r2 == Ok(0) && t == 2\n"
     <> "}\n"
 
   let test_src =

@@ -336,6 +336,11 @@ pub fn transpile_project_with_options(
     )
   let abs_root_slash = paths.absolute(project_root) <> "/"
 
+  let imported_modules =
+    list.fold(ir_modules, set.new(), fn(acc, m) {
+      list.fold(m.imports, acc, fn(s, imp) { set.insert(s, imp.module) })
+    })
+
   use #(rev_emitted, rev_origins, rev_mirror) <- result.try(
     list.try_fold(ir_modules, #([], [], []), fn(acc, ir_mod) {
       let #(names_acc, origins_acc, mirror_acc) = acc
@@ -353,7 +358,20 @@ pub fn transpile_project_with_options(
         dict.get(emitted_pkg_dirs_map, mod_name)
         |> result.unwrap(pkg_config.module_to_pkg_dir(mod_name))
       let target_dir = filepath.join(out_dir, pkg_dir)
-      let mbt_stem = filepath.base_name(pkg_dir)
+      let raw_stem = filepath.base_name(pkg_dir)
+      let mbt_stem = case
+        {
+          string.ends_with(raw_stem, "_test")
+          || string.ends_with(raw_stem, "_wbtest")
+        }
+        && {
+          !string.starts_with(mod_name, "test/")
+          || set.contains(imported_modules, mod_name)
+        }
+      {
+        True -> raw_stem <> "_mod"
+        False -> raw_stem
+      }
       let mbt_rel = pkg_dir <> "/" <> mbt_stem <> ".mbt"
 
       let mod_pkg_name = case dict.get(module_meta_by_name, mod_name) {

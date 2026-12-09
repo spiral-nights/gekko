@@ -70,7 +70,8 @@ pub fn skip_trivia(
 
 /// Byte end offset of a token in source.
 pub fn token_end(tok: Token, pos: glexer.Position) -> Int {
-  pos.byte_offset + string.byte_size(token.to_source(tok))
+  pos.byte_offset
+  + bit_array.byte_size(bit_array.from_string(token.to_source(tok)))
 }
 
 /// Build a line-preserving comment replacement matching the newline count of `[start, end)`.

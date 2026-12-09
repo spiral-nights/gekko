@@ -85,7 +85,7 @@ fn scaffold_into_dir(
     <> "version = \"0.1.0\"\n"
     <> "\n"
     <> "[dependencies]\n"
-    <> "gleam_stdlib = \">= 1.0.0 and < 2.0.0\"\n"
+    <> "gleam_stdlib = \">= 1.3.0 and < 2.0.0\"\n"
     <> "gekko_stdlib = { git = \"https://github.com/spiral-nights/gekko_stdlib.git\", ref = \"main\" }\n"
     <> "\n"
     <> "[dev-dependencies]\n"

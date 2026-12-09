@@ -32,9 +32,9 @@ import project/prepass.{GleamPatch, PackageCall, Patched, WasmImport}
 import emit/moonbit_decl.{
   type EmitCtx, EmitCtx, add_gprelude_import, add_module_import,
   align_call_args_tracked, collect_public_referenced_local_names,
-  collect_visible_alias_names, emit_constructor_prefix, emit_constructor_value,
-  emit_fn_param, emit_getter, emit_pattern, emit_type, emit_type_alias,
-  emit_type_def, escape_plain_string, escape_string_literal,
+  collect_visible_alias_names, constant_emits_as_fn, emit_constructor_prefix,
+  emit_constructor_value, emit_fn_param, emit_getter, emit_pattern, emit_type,
+  emit_type_alias, emit_type_def, escape_plain_string, escape_string_literal,
   format_function_type_params, format_type_params, infer_fn_param_types,
   is_polymorphic_constant, lookup_callee_with_bounds, lookup_ctor_field_labels,
   lookup_ctor_info, lookup_fn_param_labels, map_acc, map_index_acc,
@@ -219,8 +219,8 @@ fn emit_module_inner(
 fn emit_constant(c: IrConstant, ctx: EmitCtx) -> #(String, EmitCtx) {
   let vis = visibility(c.publicity)
   let type_params = ir_util.collect_type_vars_in_type(c.value_type)
-  case type_params {
-    [] -> {
+  case constant_emits_as_fn(c.value_type) {
+    False -> {
       let #(ty_str, ctx1) = emit_type(c.value_type, ctx)
       let #(val_str, ctx2) = emit_expr(c.value, ctx1)
       #(
@@ -235,14 +235,18 @@ fn emit_constant(c: IrConstant, ctx: EmitCtx) -> #(String, EmitCtx) {
         ctx2,
       )
     }
-    _ -> {
+    True -> {
+      let tp_str = case type_params {
+        [] -> ""
+        _ -> format_type_params(type_params)
+      }
       let #(ty_str, ctx1) = emit_type(c.value_type, ctx)
       let #(val_str, ctx2) = emit_expr(c.value, ctx1)
       #(
         "///|\n"
           <> vis
           <> "fn"
-          <> format_type_params(type_params)
+          <> tp_str
           <> " "
           <> c.name
           <> "() -> "

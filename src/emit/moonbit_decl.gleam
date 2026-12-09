@@ -493,13 +493,30 @@ pub fn emit_getter(g: IrGetter, ctx: EmitCtx) -> #(String, EmitCtx) {
   #(code, ctx1)
 }
 
+/// Return True when a Gleam `const` should be emitted as a zero-arg MoonBit
+/// function (`fn name() -> T { ... }`) rather than a top-level `let`:
+/// - Polymorphic constants require generic type parameters on `fn[T]`.
+/// - Custom-type (`IrTypeNamed`) constants avoid a MoonBit `wasm-gc`
+///   `link-core` ICE (`Basic_hash_int.Key_not_found`) on cross-package
+///   `pub let` enum constants in `moonc v1.0.0-rc1`.
+pub fn constant_emits_as_fn(ty: IrType) -> Bool {
+  case ir_util.collect_type_vars_in_type(ty) {
+    [_, ..] -> True
+    [] ->
+      case ty {
+        IrTypeNamed(..) -> True
+        _ -> False
+      }
+  }
+}
+
 pub fn is_polymorphic_constant(
   target_module: String,
   mangled_name: String,
   ctx: EmitCtx,
 ) -> Bool {
   case dict.get(ctx.project_bounds.all_consts, #(target_module, mangled_name)) {
-    Ok(ty) -> ir_util.collect_type_vars_in_type(ty) != []
+    Ok(ty) -> constant_emits_as_fn(ty)
     Error(_) ->
       case ctx.table {
         None -> False
@@ -518,13 +535,35 @@ pub fn is_polymorphic_constant(
               case found {
                 Ok(ci) ->
                   case ci.resolved_type {
-                    Some(rt) -> resolved_type_has_var(rt)
+                    Some(rt) -> resolved_type_emits_as_fn(rt)
                     None -> False
                   }
                 Error(_) -> False
               }
             }
           }
+      }
+  }
+}
+
+fn resolved_type_emits_as_fn(rt: ResolvedType) -> Bool {
+  case resolved_type_has_var(rt) {
+    True -> True
+    False ->
+      case rt {
+        NamedType(package:, name:, ..) ->
+          package != ""
+          || !{
+            name == "Int"
+            || name == "Float"
+            || name == "String"
+            || name == "Bool"
+            || name == "Nil"
+            || name == "BitArray"
+            || name == "List"
+            || name == "Result"
+          }
+        _ -> False
       }
   }
 }

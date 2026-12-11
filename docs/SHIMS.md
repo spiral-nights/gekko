@@ -78,9 +78,11 @@ gleam_stdlib = "gekko_stdlib"
 gleam_json = "gekko_json"
 ```
 
-And the **shim** package's `gleam.toml` declares which upstream package it targets and the SemVer range it was written against:
+And the **shim** package's `gleam.toml` declares `internal_modules = ["*"]` (so shim modules are hidden from Gleam LSP auto-imports, completions, and docs while `gekko` overrides this automatically during staging), which upstream package it targets, and the SemVer range it was written against:
 
 ```toml
+internal_modules = ["*"]
+
 [tools.gekko.shim_for]
 package = "gleam_json"
 version = ">= 3.0.0 and < 4.0.0"

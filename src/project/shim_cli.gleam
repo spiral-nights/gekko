@@ -360,7 +360,7 @@ pub fn new_shim_with_options(
     <> shim_name
     <> "\"\nversion = \"0.1.0\"\ndescription = \"Shim overlay for "
     <> target_pkg
-    <> "\"\n\n"
+    <> "\"\ninternal_modules = [\"*\"]\n\n"
     <> "[dependencies]\n"
     <> target_pkg
     <> " = \""
